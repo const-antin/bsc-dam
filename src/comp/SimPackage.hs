@@ -11,6 +11,11 @@ module SimPackage(
                   MethodOrderMap,
 
                   SimSchedule(..),
+                  SimModSegment(..),
+                  useModularSchedule,
+                  mkModSegId,
+                  parseModSegId,
+                  isModSegId,
                   SchedNode(..), getSchedNodeId,
                   DisjointRulesDB,
 
@@ -48,7 +53,10 @@ import SimDomainInfo
 import ForeignFunctions(ForeignFuncMap)
 
 import Control.Monad(when)
-import Data.List(groupBy)
+import Data.List(groupBy, stripPrefix)
+import System.Environment(lookupEnv)
+import System.IO.Unsafe(unsafePerformIO)
+import Text.Read(readMaybe)
 import qualified Data.Map as M
 import qualified Data.Set as S
 
@@ -68,6 +76,40 @@ type MethodOrderMap = M.Map AId (S.Set (AId, AId))
 -- map from package Ids to SimPackages
 type PackageMap = M.Map Id SimPackage
 
+data SimModSegment =
+  SimModSegment { sms_mod_name    :: String
+                , sms_seg_idx     :: Int
+                , sms_seg_id      :: AId
+                , sms_domain_id   :: DomainId
+                , sms_nodes       :: [SchedNode]
+                , sms_me_inhibits :: M.Map AId [AId]
+                , sms_meth_set    :: S.Set AId
+                }
+  deriving (Show)
+
+{-# NOINLINE useModularSchedule #-}
+useModularSchedule :: Bool
+useModularSchedule = unsafePerformIO $ do
+    mv <- lookupEnv "BSC_MODULAR_SCHEDULE"
+    return (mv == Just "1" || mv == Just "true")
+
+modSegPrefix :: String
+modSegPrefix = "__BSC_MOD_SEG_"
+
+mkModSegId :: Int -> AId
+mkModSegId idx = mk_homeless_id (modSegPrefix ++ show idx)
+
+parseModSegId :: AId -> Maybe Int
+parseModSegId aid =
+  case stripPrefix modSegPrefix (getIdBaseString aid) of
+    Just rest -> readMaybe rest
+    Nothing   -> Nothing
+
+isModSegId :: AId -> Bool
+isModSegId aid = case parseModSegId aid of
+                   Just _  -> True
+                   Nothing -> False
+
 data SimSystem =
   SimSystem { ssys_packages    :: PackageMap
             , ssys_schedules   :: [SimSchedule]
@@ -77,6 +119,7 @@ data SimSystem =
             , ssys_filemap     :: ABinMap
             , ssys_default_clk :: Maybe String
             , ssys_default_rst :: Maybe String
+            , ssys_mod_segments :: M.Map String [SimModSegment]
             }
   deriving (Show)
 

@@ -1,4 +1,4 @@
-{-# LANGUAGE CPP #-}
+{-# LANGUAGE CPP, BangPatterns #-}
 module SimExpand ( simExpand, simExpandSched, simCheckPackage ) where
 
 import Data.Maybe (isNothing, isJust, catMaybes, mapMaybe, maybeToList)
@@ -7,6 +7,7 @@ import Control.Monad (when, guard, msum {-, mapM_ -})
 import Debug.Trace
 import qualified Data.Map as M
 import qualified Data.Set as S
+import qualified Data.IntSet as IS
 
 import IOUtil(progArgs)
 import Error (internalError, EMsg, ErrMsg(..), ErrorHandle, bsError,
@@ -108,7 +109,8 @@ simExpand errh flags topname fabis = do
                      guard (not (null x))
                      return x
 
-    simscheds <- simExpandSched modinfos_used_by_name hiermap instmap topname
+    (simscheds, mod_segs) <- simExpandSchedOpt useModularSchedule
+                                 modinfos_used_by_name hiermap instmap topname
 
     return $ SimSystem { ssys_packages    = pkg_map
                        , ssys_schedules   = simscheds
@@ -118,6 +120,7 @@ simExpand errh flags topname fabis = do
                        , ssys_filemap     = filemap
                        , ssys_default_clk = top_clk
                        , ssys_default_rst = top_rst
+                       , ssys_mod_segments = mod_segs
                        }
 
 -- ===============
@@ -248,14 +251,20 @@ simExpandABin errh flags (abi,ver) = do
 simExpandSched :: [(String, (ABinModInfo,String))] -> HierMap -> InstModMap ->
                   String -> IO [SimSchedule]
 simExpandSched abis0 hiermap instmap topmod = do
+    (scheds, _) <- simExpandSchedOpt False abis0 hiermap instmap topmod
+    return scheds
+
+simExpandSchedOpt :: Bool -> [(String, (ABinModInfo,String))] -> HierMap -> InstModMap ->
+                     String -> IO ([SimSchedule], M.Map String [SimModSegment])
+simExpandSchedOpt use_modular abis0 hiermap instmap topmod = do
 
     let abis = [ (n,mi) | (n,(mi,_)) <- abis0 ]
 
     -- ----------
     -- merge the schedules
 
-    combscheds_by_domain -- :: [(AClock, CombSchedInfo)]
-        <- mergeSchedules abis hiermap instmap topmod
+    (combscheds_by_domain, mod_segs) -- :: ([(AClock, CombSchedInfo)], M.Map String [SimModSegment])
+        <- mergeSchedules use_modular abis hiermap instmap topmod
 
     -- ----------
     -- create the SimSchedule
@@ -307,7 +316,7 @@ simExpandSched abis0 hiermap instmap topmod = do
 
     let simscheds = pos_scheds
 
-    return simscheds
+    return (simscheds, mod_segs)
 
 -- ---------------
 
@@ -717,9 +726,9 @@ substOutputClockInDomainInfo parent_clk child_clk parent_dom_info =
 
 -- ----------
 
-mergeSchedules :: [(String, ABinModInfo)] -> HierMap -> InstModMap ->
-                  String -> IO [(AClock, CombSchedInfo)]
-mergeSchedules abis hiermap instmap topmod = do
+mergeSchedules :: Bool -> [(String, ABinModInfo)] -> HierMap -> InstModMap ->
+                  String -> IO ([(AClock, CombSchedInfo)], M.Map String [SimModSegment])
+mergeSchedules use_modular abis hiermap instmap topmod = do
     -- ----------
     -- trace
 
@@ -732,10 +741,14 @@ mergeSchedules abis hiermap instmap topmod = do
 
     -- ----------
 
-    let pu_map = mkParentUseModMap abis
-        smap = combineSchedInfos abis hiermap instmap pu_map topmod M.empty
+    let abi_map = M.fromList abis
+        prim_set = S.fromList (map sb_name primBlocks)
+        has_any_ffunc = any (hasFFuncArbitraryChoice . snd) abis
+        pu_map = mkParentUseModMap abis
+        (smap, mod_segs) = combineSchedInfos use_modular topmod abi_map prim_set has_any_ffunc
+                                             hiermap instmap pu_map topmod (M.empty, M.empty)
         combschedinfo = case (M.lookup topmod smap) of
-                            Just x -> x
+                            Just (x, _) -> x
                             Nothing -> internalError "combschedinfo"
 
     -- ----------
@@ -758,7 +771,7 @@ mergeSchedules abis hiermap instmap topmod = do
     -- since the domain info hasn't been built with methods, we'll need to
     -- pass them in, to add them.  (we didn't build with them, because for
     -- each submodule, we throw the method info away, so it's wasted work)
-    let res = let topabi = getABI topmod abis
+    let res = let topabi = getABIMap topmod abi_map
                   topifc = apkg_interface (abmi_apkg topabi)
               in  splitCSIByClock topifc combschedinfo
 
@@ -773,7 +786,7 @@ mergeSchedules abis hiermap instmap topmod = do
                                            (M.toList (csi_sched_map csi)) ]
         traceM ("merged domains = " ++ ppReadable domain_tuples)
 
-    return res
+    return (res, mod_segs)
 
 -- ----
 
@@ -887,23 +900,324 @@ sched (mkGCD): [(Sched start, []),
 -- Recursive function which merges the AScheduleInfos from
 -- all the ABinModInfos in the design, according to the hierarchy,
 -- to produce a CSIMap for all the module types in the design
+-- Precomputed per-module-type child schedule cache so repeated instantiations
+-- (e.g. 91x tiles, 161x links) do not rebuild reverse maps or re-filter methods.
+data ChildSchedCache = ChildSchedCache {
+    csc_rdy_map :: RdyMap,
+    csc_meth_set :: S.Set AId,
+    csc_sched_rule_edges :: [(SchedNode, [SchedNode])],
+    csc_rev_sched_map :: SchedMap,
+    csc_conflict_rule_edges :: [(AId, [AId])],
+    csc_rev_conflict_map :: ConflictMap,
+    csc_drdb_rule_edges :: [(AId, [AId])]
+}
+
+mkChildSchedCache :: ABinModInfo -> CombSchedInfo -> ChildSchedCache
+mkChildSchedCache child_abi child_csi =
+    let rdy_map = mkRdyMap child_abi
+        child_apkg = abmi_apkg child_abi
+        child_meth_set = S.fromList $ map aif_name (apkg_interface child_apkg)
+        isMethId i = i `S.member` child_meth_set
+        isMethSN sn = (getSchedNodeId sn) `S.member` child_meth_set
+
+        child_smap = csi_sched_map child_csi
+        sched_rule_edges =
+            [ (n, filter (not . isMethSN) ns)
+            | (n, ns) <- M.toList child_smap
+            , not (isMethSN n)
+            ]
+        rev_sched_map = reverseSchedMap child_smap
+
+        child_cs = csi_conflicts child_csi
+        conflict_rule_edges =
+            [ (n, filter (not . isMethId) ns)
+            | (n, ns) <- M.toList child_cs
+            , not (isMethId n)
+            ]
+        rev_conflict_map = reverseConflictMap child_cs
+
+        child_drdb = csi_drdb child_csi
+        drdb_rule_edges =
+            [ (n, filter (not . isMethId) (S.toList ns))
+            | (n, ns) <- M.toList child_drdb
+            , not (isMethId n)
+            ]
+    in ChildSchedCache {
+           csc_rdy_map = rdy_map,
+           csc_meth_set = child_meth_set,
+           csc_sched_rule_edges = sched_rule_edges,
+           csc_rev_sched_map = rev_sched_map,
+           csc_conflict_rule_edges = conflict_rule_edges,
+           csc_rev_conflict_map = rev_conflict_map,
+           csc_drdb_rule_edges = drdb_rule_edges
+       }
+
+isFFuncRRI :: RuleRelationInfo -> Bool
+isFFuncRRI (RuleRelationInfo Nothing Nothing Nothing Nothing Nothing (Just CFFuncArbitraryChoice)) = True
+isFFuncRRI _ = False
+
+hasFFuncArbitraryChoice :: ABinModInfo -> Bool
+hasFFuncArbitraryChoice abi =
+    let (RuleRelationDB _ rrmap) = asi_rule_relation_db (abmi_aschedinfo abi)
+    in any isFFuncRRI (M.elems rrmap)
+
+type CSICacheMap = M.Map String (CombSchedInfo, ChildSchedCache)
+type ModSegMap   = M.Map String [SimModSegment]
+
+-- Per-clock-domain modular schedule summarization:
+-- Partitions internal (non-method, non-clock-crossing) nodes of a module M
+-- into convex equivalence classes keyed by (DomainId, afterBoundarySet, beforeBoundarySet).
+-- Each class becomes a single segment node Exec (__BSC_MOD_SEG_k) in M's summary,
+-- preserving 100% of ordering, cycle detection, CDC domains, and ME-inhibitor semantics.
+summarizeModuleCSI :: String -> ABinModInfo -> CombSchedInfo ->
+                      Maybe (CombSchedInfo, [SimModSegment])
+summarizeModuleCSI modName abi csi =
+    let apkg = abmi_apkg abi
+        ifcs = apkg_interface apkg
+        meth_set = S.fromList $ map aif_name ifcs
+        vmeth_set = S.fromList [ aif_name i | i@(AIDef {}) <- ifcs ]
+        dmap = csi_domain_info_map csi
+        isUngatedClk c = aclock_gate c == aTrue
+        all_ungated = all (\di -> all isUngatedClk (di_clocks di) &&
+                                  all (\(_, nc) -> isUngatedClk nc) (di_clock_substs di))
+                          (M.elems dmap)
+        rule_to_dom = M.fromList [ (r, domId)
+                                 | (domId, di) <- M.toList dmap
+                                 , r <- di_rules di
+                                 ]
+        cc_rules = S.fromList $ concatMap di_clock_crossing_rules (M.elems dmap)
+        smap = csi_sched_map csi
+        isInternalNode u =
+            let r = getSchedNodeId u
+            in not (r `S.member` meth_set) &&
+               not (r `S.member` cc_rules) &&
+               M.member r rule_to_dom
+        internal_count = length [ u | u <- M.keys smap, isInternalNode u ]
+        boundary_count = M.size smap - internal_count
+    in if not all_ungated || internal_count < 2 || boundary_count > 512
+       then Nothing
+       else
+         let sorted_nodes = sort $ M.keys smap
+             nodesToInt = M.fromList $ zip (map FSN sorted_nodes) [0..]
+             getInt n = M.findWithDefault (internalError "summarizeModuleCSI.getInt") (FSN n) nodesToInt
+             intToNodes = M.fromList $ zip [0..] sorted_nodes
+             getNode i = M.findWithDefault (internalError "summarizeModuleCSI.getNode") i intToNodes
+             sched_graph_int = M.toList $ M.mapKeys getInt $ M.map (map getInt) smap
+         in case tsort sched_graph_int of
+              Left _ -> Nothing -- fall back to standard flattening if cycles need FFunc breaking
+              Right order_ints ->
+                let topo_order = map getNode order_ints
+                    boundary_nodes = [ u | u <- topo_order, not (isInternalNode u) ]
+                    bToIdx = M.fromList $ zip boundary_nodes [0..]
+                    rev_smap = reverseSchedMap smap
+
+                    -- Forward pass: boundary nodes that must execute BEFORE u
+                    afterMap = foldl' stepAfter M.empty topo_order
+                      where
+                        stepAfter m u =
+                            let ps = M.findWithDefault [] u smap
+                                addP acc p = case M.lookup p bToIdx of
+                                               Just bi -> IS.insert bi acc
+                                               Nothing -> IS.union (M.findWithDefault IS.empty p m) acc
+                                !s = foldl' addP IS.empty ps
+                            in M.insert u s m
+
+                    -- Backward pass: boundary nodes that must execute AFTER u
+                    beforeMap = foldl' stepBefore M.empty (reverse topo_order)
+                      where
+                        stepBefore m u =
+                            let ss = M.findWithDefault [] u rev_smap
+                                addS acc s = case M.lookup s bToIdx of
+                                               Just bi -> IS.insert bi acc
+                                               Nothing -> IS.union (M.findWithDefault IS.empty s m) acc
+                                !s = foldl' addS IS.empty ss
+                            in M.insert u s m
+
+                    -- Group internal nodes by convex signature (domId, after, before),
+                    -- preserving topological order within each segment.
+                    addToSig (sigOrder, sigMap) u =
+                        let domId = M.findWithDefault (internalError "summarizeModuleCSI.dom")
+                                                      (getSchedNodeId u) rule_to_dom
+                            sig = (domId, M.findWithDefault IS.empty u afterMap,
+                                          M.findWithDefault IS.empty u beforeMap)
+                        in case M.lookup sig sigMap of
+                             Nothing -> (sig : sigOrder, M.insert sig [u] sigMap)
+                             Just us -> (sigOrder, M.insert sig (u : us) sigMap)
+
+                    (revSigOrder, sigMapRev) =
+                        foldl' addToSig ([], M.empty) [ u | u <- topo_order, isInternalNode u ]
+                    sigOrder = reverse revSigOrder
+                    indexedSegs =
+                        [ (idx, domId, reverse (M.findWithDefault [] sig sigMapRev))
+                        | (idx, sig@(domId, _, _)) <- zip [0..] sigOrder
+                        ]
+                in if length indexedSegs >= internal_count
+                   then Nothing -- no compression gained
+                   else
+                     let nodeToSeg = M.fromList
+                             [ (u, Exec (mkModSegId idx))
+                             | (idx, _, us) <- indexedSegs
+                             , u <- us
+                             ]
+                         mapPrior p = M.findWithDefault p p nodeToSeg
+
+                         -- Summary schedule graph: boundary nodes + Exec (__BSC_MOD_SEG_k)
+                         boundary_edges =
+                             [ (b, stableOrdNub [ mapPrior p | p <- M.findWithDefault [] b smap ])
+                             | b <- boundary_nodes
+                             ]
+                         seg_edges =
+                             [ let sNode = Exec (mkModSegId idx)
+                                   ps = stableOrdNub
+                                          [ p'
+                                          | u <- us
+                                          , p <- M.findWithDefault [] u smap
+                                          , let p' = mapPrior p
+                                          , p' /= sNode
+                                          ]
+                               in (sNode, ps)
+                             | (idx, _, us) <- indexedSegs
+                             ]
+                         sum_smap = M.fromList (boundary_edges ++ seg_edges)
+
+                         -- Order segments according to sum_smap so ME inhibitors reflect
+                         -- the exact runtime execution order of segments!
+                         segNodesByIdx = M.fromList [ (idx, us) | (idx, _, us) <- indexedSegs ]
+                         sum_sorted = sort $ M.keys sum_smap
+                         sumN2I = M.fromList $ zip (map FSN sum_sorted) ([0..] :: [Int])
+                         sumI2N = M.fromList $ zip ([0..] :: [Int]) sum_sorted
+                         sum_graph_int = M.toList $ M.mapKeys (\n -> M.findWithDefault 0 (FSN n) sumN2I)
+                                                  $ M.map (map (\n -> M.findWithDefault 0 (FSN n) sumN2I)) sum_smap
+                         sum_topo = case tsort sum_graph_int of
+                                      Right is -> map (\i -> M.findWithDefault (internalError "sum_topo") i sumI2N) is
+                                      Left _   -> sum_sorted
+                         expandSumNode u@(Exec aid) =
+                             case parseModSegId aid of
+                               Just idx -> M.findWithDefault [] idx segNodesByIdx
+                               Nothing  -> [u]
+                         expandSumNode u = [u]
+                         seg_exec_order = concatMap expandSumNode sum_topo
+
+                         -- Local ME inhibitors across M's actual segment execution order
+                         local_drdb = csi_drdb csi
+                         (_, revInhibs) = foldl' stepME (S.empty, []) seg_exec_order
+                           where
+                             stepME (seen, res) (Exec r) =
+                                 if r `S.member` vmeth_set
+                                 then (seen, res)
+                                 else (S.insert r seen, res)
+                             stepME (seen, res) (Sched r) =
+                                 case M.lookup r local_drdb of
+                                   Nothing -> (seen, res)
+                                   Just dset ->
+                                     let inh = S.intersection dset seen
+                                     in if S.null inh
+                                        then (seen, res)
+                                        else (seen, (r, S.toList inh) : res)
+                         all_me_inhibs = M.fromList (reverse revInhibs)
+
+                         -- Ensure any cross-segment ME inhibitor (r1 in Seg_a inhibits r2 in Seg_b)
+                         -- adds the ordering edge Seg_a -> Seg_b into sum_smap so parent modules
+                         -- ALWAYS execute Seg_a before Seg_b! Since stepME follows sum_topo,
+                         -- these edges are strictly forward and can never create a local cycle.
+                         ruleToSegIdx = M.fromList
+                             [ (getSchedNodeId u, idx)
+                             | (idx, _, us) <- indexedSegs
+                             , u <- us
+                             ]
+                         me_priors_by_seg =
+                             foldl' (\m (r2, r1s) ->
+                                       case M.lookup r2 ruleToSegIdx of
+                                         Nothing -> m
+                                         Just b_idx ->
+                                           let a_nodes = [ Exec (mkModSegId a_idx)
+                                                         | r1 <- r1s
+                                                         , Just a_idx <- [M.lookup r1 ruleToSegIdx]
+                                                         , a_idx /= b_idx
+                                                         ]
+                                           in if null a_nodes
+                                              then m
+                                              else M.insertWith (++) (Exec (mkModSegId b_idx)) a_nodes m)
+                                    M.empty (M.toList all_me_inhibs)
+                         sum_smap_final = M.unionWith (\a b -> stableOrdNub (a ++ b)) me_priors_by_seg sum_smap
+
+                         segs =
+                             [ let seg_rids = S.fromList [ r | Sched r <- us ]
+                                   seg_inhibs = M.filterWithKey (\k _ -> k `S.member` seg_rids) all_me_inhibs
+                               in SimModSegment {
+                                      sms_mod_name    = modName,
+                                      sms_seg_idx     = idx,
+                                      sms_seg_id      = mkModSegId idx,
+                                      sms_domain_id   = domId,
+                                      sms_nodes       = us,
+                                      sms_me_inhibits = seg_inhibs,
+                                      sms_meth_set    = meth_set
+                                  }
+                             | (idx, domId, us) <- indexedSegs
+                             ]
+
+                         isBoundaryRuleId r = (r `S.member` meth_set) || (r `S.member` cc_rules)
+
+                         -- Only boundary-to-boundary conflicts remain visible to parent
+                         sum_conflicts =
+                             M.fromList
+                               [ (r, filter isBoundaryRuleId bs)
+                               | (r, bs) <- M.toList (csi_conflicts csi)
+                               , isBoundaryRuleId r
+                               ]
+
+                         -- Only boundary-to-boundary disjointness remains visible to parent
+                         sum_drdb =
+                             M.fromList
+                               [ (r, S.filter isBoundaryRuleId ds)
+                               | (r, ds) <- M.toList local_drdb
+                               , isBoundaryRuleId r
+                               ]
+
+                         sum_rrmap =
+                             M.filterWithKey (\(r1, r2) _ -> isBoundaryRuleId r1 && isBoundaryRuleId r2)
+                                             (csi_rule_rel_map csi)
+
+                         -- Update each clock domain's di_rules to list its segments + any cc_rules
+                         segsByDom = foldl' (\m (idx, domId, _) ->
+                                               M.insertWith (++) domId [mkModSegId idx] m)
+                                            M.empty (reverse indexedSegs)
+                         updateDI domId di =
+                             let domSegs = M.findWithDefault [] domId segsByDom
+                                 keptCC = filter (`S.member` cc_rules) (di_rules di)
+                             in di { di_rules = domSegs ++ keptCC }
+                         sum_dmap = M.mapWithKey updateDI dmap
+
+                         sum_csi = CombSchedInfo {
+                                       csi_conflicts = sum_conflicts,
+                                       csi_drdb = sum_drdb,
+                                       csi_sched_map = sum_smap_final,
+                                       csi_rule_rel_map = sum_rrmap,
+                                       csi_domain_info_map = sum_dmap
+                                   }
+                     in Just (sum_csi, segs)
+
 -- (from which we'll just take the CSI associated with the top
 -- module type, but the others are in the map for merging along
 -- the way).
-combineSchedInfos :: [(String, ABinModInfo)] ->
+combineSchedInfos :: Bool -> String ->
+                     M.Map String ABinModInfo -> S.Set String -> Bool ->
                      HierMap -> InstModMap -> ParentUseModMap ->
-                     String -> CSIMap -> CSIMap
-combineSchedInfos abis hiermap instmap pu_map curmod smap =
+                     String -> (CSICacheMap, ModSegMap) -> (CSICacheMap, ModSegMap)
+combineSchedInfos use_modular topmod abi_map prim_set has_any_ffunc hiermap instmap pu_map curmod (smap, segmap) =
     let
         -- the map for this module
         use_map = findParentUseMap pu_map curmod
 
-        curmod_abi = getABI curmod abis
+        curmod_abi = getABIMap curmod abi_map
 
         -- this returns the Id map separately
         -- (no need for it to be stored an accumulated in the CSI;
         --  it's like the parent use map)
-        (dom_id_map, curmod_csi) = makeCSIForModule curmod_abi
+        (dom_id_map, curmod_csi) = makeCSIForModule has_any_ffunc curmod_abi
+
+        -- Only curmod's own schedule nodes can ever appear in curmod's use_map.
+        curmod_own_nodes = S.fromList (M.keys (csi_sched_map curmod_csi))
 
         -- map from inst name as String to its AVInst
         avi_map =
@@ -917,53 +1231,64 @@ combineSchedInfos abis hiermap instmap pu_map curmod smap =
                 Nothing -> internalError ("SimExpand.getAVInst: " ++
                                           "cannot find " ++ s)
 
-        -- don't follow prim modules
-        prim_names = map sb_name primBlocks
+        finalizeCSI csi0 sm0 sgm0 =
+            if use_modular && curmod /= topmod
+            then case summarizeModuleCSI curmod curmod_abi csi0 of
+                   Just (sum_csi, segs) ->
+                     let !cache = mkChildSchedCache curmod_abi sum_csi
+                     in (M.insert curmod (sum_csi, cache) sm0, M.insert curmod segs sgm0)
+                   Nothing ->
+                     let !cache = mkChildSchedCache curmod_abi csi0
+                     in (M.insert curmod (csi0, cache) sm0, sgm0)
+            else
+              let !cache = mkChildSchedCache curmod_abi csi0
+              in (M.insert curmod (csi0, cache) sm0, sgm0)
     in
         case (M.lookup curmod smap) of
-          Just cschedinfo -> smap
+          Just _ -> (smap, segmap)
           Nothing ->
             case (M.lookup curmod hiermap) of
               Nothing -> internalError ("combineSchedInfos: " ++ curmod)
               -- the noinline instances don't have schedule info,
               -- so it's okay to ignore them
-              Just ([],_) -> M.insert curmod curmod_csi smap
+              Just ([],_) -> finalizeCSI curmod_csi smap segmap
               Just (insts, _) ->
                 let
-                    foldfunc :: (String, String) ->
-                                (ABinModInfo, CombSchedInfo, CSIMap) ->
-                                (ABinModInfo, CombSchedInfo, CSIMap)
-                    foldfunc (inst, mod) (p_abi, p_csi, smap) =
-                      let s_abi = getABI mod abis
-                          smap' = combineSchedInfos
-                                      abis hiermap instmap pu_map mod smap
-                          s_csi = case (M.lookup mod smap') of
-                                      Just x -> x
-                                      Nothing ->
-                                          internalError ("s_csi: " ++ mod)
-                      in
-                        if (mod `elem` prim_names)
-                        then
-                          let csi' = combinePrimClocks dom_id_map p_csi
-                                                       inst (getAVInst inst)
-                                                       mod
-                          in (p_abi, csi', smap)
-                        else
-                          let csi' = combineCombSchedInfo use_map dom_id_map
-                                                          p_abi p_csi
-                                                          inst (getAVInst inst)
-                                                          s_abi s_csi
-                          in (p_abi, csi', smap')
-                    (_, combined_csi, new_smap) =
-                        foldr foldfunc (curmod_abi, curmod_csi, smap) insts
+                    foldfunc :: (CombSchedInfo, CSICacheMap, ModSegMap) ->
+                                (String, String) ->
+                                (CombSchedInfo, CSICacheMap, ModSegMap)
+                    foldfunc (!p_csi, !smap_acc, !segmap_acc) (inst, mod) =
+                      if (mod `S.member` prim_set)
+                      then
+                        let !csi' = combinePrimClocks dom_id_map p_csi
+                                                      inst (getAVInst inst)
+                                                      mod
+                        in (csi', smap_acc, segmap_acc)
+                      else
+                        let s_abi = getABIMap mod abi_map
+                            (smap', segmap') =
+                                combineSchedInfos
+                                    use_modular topmod abi_map prim_set has_any_ffunc
+                                    hiermap instmap pu_map mod (smap_acc, segmap_acc)
+                            (s_csi, s_cache) = case (M.lookup mod smap') of
+                                        Just x -> x
+                                        Nothing ->
+                                            internalError ("s_csi: " ++ mod)
+                            !csi' = combineCombSchedInfo use_map curmod_own_nodes dom_id_map
+                                                         curmod_abi p_csi
+                                                         inst (getAVInst inst)
+                                                         s_abi s_csi s_cache
+                        in (csi', smap', segmap')
+                    (combined_csi, new_smap, new_segmap) =
+                        foldl' foldfunc (curmod_csi, smap, segmap) (reverse insts)
                 in
-                    M.insert curmod combined_csi new_smap
+                    finalizeCSI combined_csi new_smap new_segmap
 
 
 -- Given a module ABI, construct the initial CSI for the module,
 -- from its schedule and package.
-makeCSIForModule :: ABinModInfo -> (DomainIdMap, CombSchedInfo)
-makeCSIForModule curmod_abi =
+makeCSIForModule :: Bool -> ABinModInfo -> (DomainIdMap, CombSchedInfo)
+makeCSIForModule has_any_ffunc curmod_abi =
     let
         curmod_aschedinfo = abmi_aschedinfo curmod_abi
 
@@ -978,14 +1303,21 @@ makeCSIForModule curmod_abi =
         curmod_drdb = exclRulesDBToDisjRulesDB $
                           asi_exclusive_rules_db curmod_aschedinfo
 
-        (RuleRelationDB _ curmod_rule_rel_map)
-            = asi_rule_relation_db curmod_aschedinfo
-
         curmod_apkg    = abmi_apkg            curmod_abi
+        curmod_iface   = apkg_interface       curmod_apkg
+        curmod_meth_set = S.fromList $ map aif_name curmod_iface
+
+        curmod_rule_rel_map =
+            if not has_any_ffunc
+            then M.empty
+            else let (RuleRelationDB _ raw_rrmap) = asi_rule_relation_db curmod_aschedinfo
+                     keepEntry (i1, i2) rri =
+                         isFFuncRRI rri || (i1 `S.member` curmod_meth_set && i2 `S.member` curmod_meth_set)
+                 in M.filterWithKey keepEntry raw_rrmap
+
         curmod_domains = apkg_clock_domains   curmod_apkg
         curmod_rules   = apkg_rules           curmod_apkg
         curmod_insts   = apkg_state_instances curmod_apkg
-        curmod_iface   = apkg_interface       curmod_apkg
         (curmod_dom_id_map, curmod_dmap) =
             makeDomainMaps curmod_domains curmod_rules
                 curmod_insts curmod_iface
@@ -998,13 +1330,6 @@ makeCSIForModule curmod_abi =
                   csi_domain_info_map = curmod_dmap
               }
     in
-        -- return the domain Id map separately
-        --     we *could* store the Id map in the CSI,
-        --     but right now we don't ever need the info from the children
-        --     (it's like the parent use info)
-        --     so it's not really something we accumulate and need at the end.
-        --     conceivable, though, we *could* accumulate it, by qualifying
-        --     the clocks ... in case someday we want the info?
         (curmod_dom_id_map, csi)
 
 
@@ -1012,47 +1337,34 @@ makeCSIForModule curmod_abi =
 
 -- Function to merge one submodule's CombSchedInfo into its parent's info.
 -- This will be folded across all the submodule instances in a parent mod.
-combineCombSchedInfo :: ParentUseMap -> DomainIdMap ->
+combineCombSchedInfo :: ParentUseMap -> S.Set SchedNode -> DomainIdMap ->
                         ABinModInfo -> CombSchedInfo ->
                         String -> AVInst ->
-                        ABinModInfo -> CombSchedInfo ->
+                        ABinModInfo -> CombSchedInfo -> ChildSchedCache ->
                         CombSchedInfo
-combineCombSchedInfo use_map domain_id_map parent_abi parent_csi
-                     inst avinst child_abi child_csi =
+combineCombSchedInfo use_map curmod_own_nodes domain_id_map parent_abi parent_csi
+                     inst avinst child_abi child_csi child_cache =
     -- for each node of parent that references a method of the submod,
     -- add an edge from the parent node to all places pointed to from
     -- the Sched node for calls to RDY methods and Exec node for calls
     -- the actual non-RDY methods.
     let
-        parent_nodes = M.keys (csi_sched_map parent_csi)
+        rdy_map = csc_rdy_map child_cache
+        child_meth_set = csc_meth_set child_cache
 
-        -- mapping from Rdy Id back to its method Id
-        -- XXX store this in the info for a module?
-        rdy_map = mkRdyMap child_abi
-
-        -- for each node in the parent schedule, find its uses in the child
-        makeParentNodeUses node = (node, findUses use_map rdy_map inst node)
-
-        parent_uses = map makeParentNodeUses parent_nodes
-
-        -- once we join the child methods to the parent rules which use
-        -- them, we need to remove all the methods from the child's
-        -- schedule graph and conflicts (even the methods not used by
-        -- any parent rules), so we need to know which are the method Ids
-        child_apkg = abmi_apkg child_abi
-        child_meth_set = S.fromList $ map aif_name (apkg_interface child_apkg)
+        -- O(1) lookup of only the parent rules/methods that actually use `inst`!
+        parent_uses = findInstUses use_map rdy_map curmod_own_nodes inst
 
         -- combine each part of the CSI
         comb_sched_map = combineSchedMap inst parent_uses
-                             child_meth_set
+                             child_cache
                              (csi_sched_map parent_csi)
                              (csi_sched_map child_csi)
         comb_conflicts = combineSchedConflicts inst parent_uses
-                             child_meth_set
+                             child_cache
                              (csi_conflicts parent_csi)
-                             (csi_conflicts child_csi)
         comb_drdb = combineSchedDRDB inst parent_uses
-                        child_meth_set
+                        child_cache
                         (csi_drdb parent_csi)
                         (csi_drdb child_csi)
         comb_rule_rel_db = combineSchedRuleRelDB inst parent_uses
@@ -1356,40 +1668,34 @@ combineDomainInfoMap inst avinst
     in  combinedInfo
 
 
-combineSchedDRDB :: String -> [(SchedNode,[SchedNode])] -> S.Set AId ->
+combineSchedDRDB :: String -> [(SchedNode,[SchedNode])] -> ChildSchedCache ->
                     DisjointRulesDB -> DisjointRulesDB ->
                     DisjointRulesDB
-combineSchedDRDB inst parent_use_map child_meth_set parent_map child_map =
+combineSchedDRDB inst parent_use_map child_cache parent_map child_map =
     let
-        -- start by adding all nodes in the child map to the parent map,
-        -- which requires qualifying all the nodes of the child
-        -- (but don't include methods)
+        child_meth_set = csc_meth_set child_cache
         isMethId i = i `S.member` child_meth_set
-        child_edges = mapSnd S.toList (M.toList child_map)
-        child_rule_edges =
-            let -- first remove edges from method Ids
-                edges' = filter (not . isMethId . fst) child_edges
-            in  -- then remove edges to method Ids
-                map (\ (n,ns) -> (n, filter (not . isMethId) ns)) edges'
-        -- qualify the remaining edges
-        qual_child_edges = mapSnd (S.fromList) $
-                               qualifyChildDRDBGraph inst child_rule_edges
+        -- qualify the cached non-method edges
+        qual_child_edges = mapSnd S.fromList $
+                               qualifyChildDRDBGraph inst (csc_drdb_rule_edges child_cache)
         start_comb_map = (M.fromList qual_child_edges) `M.union` parent_map
 
-        -- the disjoint map should be the same in both directions,
-        -- so no need to reverse it!
-
-        -- but combine sched and exec nodes of parent rules and
+        -- combine sched and exec nodes of parent rules and
         -- remove uses of sched node (RDY signals) and flatten to just AId
         flat_use_map =
-            let convEdge (snode, ns) =
-                    (getSchedNodeId snode,
-                     map getSchedNodeId (filter (not . isSchedNode) ns))
-                flat_edges = map convEdge parent_use_map
-            in  foldr (uncurry (M.insertWith union)) M.empty flat_edges
+            let insEdge m (snode, ns) =
+                    let exs = S.fromList $ map getSchedNodeId (filter (not . isSchedNode) ns)
+                    in if S.null exs
+                       then m
+                       else M.insertWith S.union (getSchedNodeId snode) exs m
+            in  foldl' insEdge M.empty parent_use_map
 
-        -- but we do need to reverse the use map
-        rev_flat_use_map = reverseMap flat_use_map
+        -- reverse use map: child methId -> set of parent ruleIds
+        rev_flat_use_map =
+            M.foldlWithKey'
+                (\rm pId meths ->
+                    S.foldl' (\rm' m -> M.insertWith S.union m (S.singleton pId) rm') rm meths)
+                M.empty flat_use_map
 
         findDisjointChildRules :: AId -> [AId]
         findDisjointChildRules methId =
@@ -1403,56 +1709,58 @@ combineSchedDRDB inst parent_use_map child_meth_set parent_map child_map =
                 Nothing -> []
                 Just nset ->
                     let meths = filter isMethId (S.toList nset)
-                        lookupMeth m =
-                            case (M.lookup m rev_flat_use_map) of
-                                Nothing -> []
-                                Just parent_ns -> parent_ns
-                    in  foldr union [] (map lookupMeth meths)
+                        lookupMeth m = M.findWithDefault S.empty m rev_flat_use_map
+                    in  S.toList $ foldl' S.union S.empty (map lookupMeth meths)
 
-        handleParentNode :: (AId, [AId]) -> DisjointRulesDB ->
-                            DisjointRulesDB
-        handleParentNode (parentId, uses) dmap =
-            let handleUse :: AId -> DisjointRulesDB -> DisjointRulesDB
-                handleUse useId dmap =
+        handleParentNode :: DisjointRulesDB -> (AId, S.Set AId) -> DisjointRulesDB
+        handleParentNode dmap0 (parentId, uses) =
+            let handleUse :: DisjointRulesDB -> AId -> DisjointRulesDB
+                handleUse dmap useId =
                     let child_disjoints = map (qualifyChildId inst)
                                               (findDisjointChildRules useId)
                         parent_disjoints = findDisjointParentRules useId
                         disjoints = child_disjoints ++ parent_disjoints
-                        edges = [(parentId, S.fromList disjoints)] ++
-                                [(d, S.singleton parentId) | d <- disjoints]
-                    in  M.unionWith S.union (M.fromListWith S.union edges) dmap
-            in  foldr handleUse dmap uses
+                    in if null disjoints
+                       then dmap
+                       else let edges = (parentId, S.fromList disjoints) :
+                                        [(d, S.singleton parentId) | d <- disjoints]
+                            in  M.unionWith S.union (M.fromListWith S.union edges) dmap
+            in  S.foldl' handleUse dmap0 uses
     in
-        foldr handleParentNode start_comb_map (M.toList flat_use_map)
+        if M.null flat_use_map
+        then start_comb_map
+        else foldl' handleParentNode start_comb_map (M.toList flat_use_map)
 
 
 combineSchedRuleRelDB :: String -> [(SchedNode,[SchedNode])] -> S.Set AId ->
                          RuleRelationMap -> RuleRelationMap ->
                          RuleRelationMap
-combineSchedRuleRelDB inst parent_use_map child_meth_set parent_map child_map =
+combineSchedRuleRelDB inst parent_use_map child_meth_set parent_map child_map
+    | M.null child_map = parent_map
+    | otherwise =
     let
         isMethId i = i `S.member` child_meth_set
 
         -- combine sched and exec nodes of parent rules and
         -- remove uses of sched node (RDY signals) and flatten to just AId
         flat_use_map =
-            let convEdge (snode, ns) =
-                    (getSchedNodeId snode,
-                     map getSchedNodeId (filter (not . isSchedNode) ns))
-                flat_edges = map convEdge parent_use_map
-            in  foldr (uncurry (M.insertWith union)) M.empty flat_edges
+            let insEdge m (snode, ns) =
+                    let exs = S.fromList $ map getSchedNodeId (filter (not . isSchedNode) ns)
+                    in if S.null exs
+                       then m
+                       else M.insertWith S.union (getSchedNodeId snode) exs m
+            in  foldl' insEdge M.empty parent_use_map
 
         -- reverse to make it a map from child Id to parent uses
-        rev_flat_use_map = reverseMap flat_use_map
-
-        -- make a new set of edges (with possible duplicates) by qualifying
-        -- children IDs and replacing methods with parent rules that call them
+        rev_flat_use_map =
+            M.foldlWithKey'
+                (\rm pId meths ->
+                    S.foldl' (\rm' m -> M.insertWith S.union m (S.singleton pId) rm') rm meths)
+                M.empty flat_use_map
 
         expandMeth i =
             if (isMethId i)
-            then case (M.lookup i rev_flat_use_map) of
-                   Nothing -> []
-                   Just parent_ns -> parent_ns
+            then S.toList (M.findWithDefault S.empty i rev_flat_use_map)
             else [qualifyChildId inst i]
 
         makePairs i1s i2s = [ (i1, i2) | i1 <- i1s, i2 <- i2s ]
@@ -1470,188 +1778,101 @@ combineSchedRuleRelDB inst parent_use_map child_meth_set parent_map child_map =
         map_insertManyWith unionRuleRelationInfo new_map_pairs parent_map
 
 
-combineSchedConflicts :: String -> [(SchedNode,[SchedNode])] -> S.Set AId ->
-                         ConflictMap -> ConflictMap -> ConflictMap
-combineSchedConflicts inst parent_uses child_meth_set parent_cs child_cs =
+combineSchedConflicts :: String -> [(SchedNode,[SchedNode])] -> ChildSchedCache ->
+                         ConflictMap -> ConflictMap
+combineSchedConflicts inst parent_uses child_cache parent_cs =
     let
-        -- start by adding all conflicts in the child list to the parent list,
-        -- which requires qualifying all the conflicts of the child
-        -- (but don't add conflicts from or to methods!)
-        isMethId i = i `S.member` child_meth_set
-        child_edges = M.toList child_cs
-        child_rule_edges =
-            let -- first remove edges from method nodes
-                edges' = filter (not . isMethId . fst) child_edges
-            in  -- then remove any ingoing nodes
-                map (\ (n,ns) -> (n, filter (not . isMethId) ns)) edges'
-        -- qualify the remaining edges
-        qual_child_edges = qualifyChildConflictGraph inst child_rule_edges
+        -- qualify the cached non-method conflicts
+        qual_child_edges = qualifyChildConflictGraph inst (csc_conflict_rule_edges child_cache)
         -- add them to the parent
         start_comb_cs = M.union (M.fromList qual_child_edges) parent_cs
 
-        -- for finding incoming edges, reverse the child list
-        -- XXX are we constructing this more than once, if we instantiate
-        -- XXX the same module multiple times?
-        rev_child_cmap = reverseConflictMap child_cs
-
-        -- XXX until rules can block methods, this is empty
-        findBlockers :: AId -> [AId]
-        findBlockers methId = []
+        rev_child_cmap = csc_rev_conflict_map child_cache
 
         findBlockees :: AId -> [AId]
         findBlockees methId =
             case (M.lookup methId rev_child_cmap) of
                 Nothing -> []
-                    -- value methods will not be found, so don't error
-                    --internalError ("findBlockees: " ++ ppReadable methId)
                 Just ns -> ns
-                    -- don't reintroduce edges to methods
-                    -- XXX can't happen because method conflicts are
-                    -- XXX annotated and not in the conflicts list
-                    --filter (not . isMethId) ns
 
-        -- for each use of a given node in the parent schedule,
-        -- we do two things:
-        --   * If there are any conflicts which block the used method
-        --     (not possible until rules can be more urgent), we add those
-        --     blockers to the parent rule's list.
-        --   * If there are any rules which are blocked by the method,
-        --     they now have to be blocked by all the parent rules which
-        --     use the method.
-        -- XXX does it matter if the parent node is a sched or exec node?
-        -- XXX Can ignore uses in sched nodes, since they are only value
-        -- XXX methods, and so any blocker would show up in the RDY
-        -- XXX (that is, for now value methods don't have a CF/WF, and
-        -- XXX don't appear in the conflicts in the schedule).
-
-        handleParentNode :: (SchedNode, [SchedNode]) -> ConflictMap ->
-                            ConflictMap
-        -- XXX ignore sched nodes as described above
-        handleParentNode (Sched _, _) cmap = cmap
-        handleParentNode (Exec parentId, uses) cmap =
+        handleParentNode :: ConflictMap -> (SchedNode, [SchedNode]) -> ConflictMap
+        handleParentNode cmap (Sched _, _) = cmap
+        handleParentNode cmap (Exec parentId, uses) =
             let
-                handleUse :: SchedNode -> ConflictMap -> ConflictMap
-                -- XXX ignore sched node as described above
-                handleUse (Sched _) cmap = cmap
-                handleUse (Exec useId) cmap =
-                    let outs = findBlockers useId
-                        q_outs = map (qualifyChildId inst) outs
-                        ins = findBlockees useId
-                        q_ins = map (qualifyChildId inst) ins
-                        edges = [(parentId, q_outs)] ++
-                                [(q_in, [parentId]) | q_in <- q_ins]
-                        trace_dump =
-                            if (trace_mergesched)
-                            then trace("combine conflicts: (pnode,use) = " ++
-                                       ppReadable (parentId,useId)) $
-                                 trace("  ins: " ++ ppReadable ins) $
-                                 trace("  outs: " ++ ppReadable outs)
-                            else id
-                    in
-                        trace_dump $
-                        M.unionWith (++) (M.fromListWith (++) edges) cmap
-            in  foldr handleUse cmap uses
+                handleUse :: ConflictMap -> SchedNode -> ConflictMap
+                handleUse cmap' (Sched _) = cmap'
+                handleUse cmap' (Exec useId) =
+                    let ins = findBlockees useId
+                    in if null ins
+                       then cmap'
+                       else let q_ins = map (qualifyChildId inst) ins
+                                edges = [(q_in, [parentId]) | q_in <- q_ins]
+                            in  M.unionWith (++) (M.fromListWith (++) edges) cmap'
+            in  foldl' handleUse cmap uses
     in
-        foldr handleParentNode start_comb_cs parent_uses
+        foldl' handleParentNode start_comb_cs parent_uses
 
 
-combineSchedMap :: String -> [(SchedNode,[SchedNode])] -> S.Set AId ->
+combineSchedMap :: String -> [(SchedNode,[SchedNode])] -> ChildSchedCache ->
                    SchedMap -> SchedMap -> SchedMap
-combineSchedMap inst parent_uses child_meth_set parent_smap child_smap =
+combineSchedMap inst parent_uses child_cache parent_smap child_smap =
     let
-        -- start by adding all nodes in the child to the parent,
-        -- which requires qualifying all the nodes of the child
-        -- (but don't add edges from or to methods!)
+        child_meth_set = csc_meth_set child_cache
         isMethSN sn = (getSchedNodeId sn) `S.member` child_meth_set
-        child_edges = M.toList child_smap
-        child_rule_edges =
-            let -- first remove edges from method nodes
-                edges' = filter (not . isMethSN . fst) child_edges
-            in  -- then remove any ingoing nodes
-                map (\ (n,ns) -> (n, filter (not . isMethSN) ns)) edges'
-        -- qualify the remaining edges
-        qual_child_edges = qualifyChildSchedGraph inst child_rule_edges
+        -- qualify the cached non-method edges
+        qual_child_edges = qualifyChildSchedGraph inst (csc_sched_rule_edges child_cache)
         start_comb_smap = M.union (M.fromList qual_child_edges) parent_smap
 
-        -- for finding incoming edges, reverse the child map
-        -- XXX are we constructing this more than once, if we instantiate
-        -- XXX the same module multiple times?
-        rev_child_smap = reverseSchedMap child_smap
+        rev_child_smap = csc_rev_sched_map child_cache
 
-        -- XXX maybe the best thing to do here is to first add all
-        -- XXX edges from parent rules to methods they use.
-        -- XXX *then* remove all methods, one at a time, by reconnecting
-        -- XXX ingoing and outgoing nodes.
-        -- XXX this allows for two rules to get an edge because two methods
-        -- XXX had an edge, etc.
-
-        -- find outgoing edges
         findOutEdges use_node =
             case (M.lookup use_node child_smap) of
                 Nothing -> internalError ("findOutEdges")
                 Just [] -> []
-                Just ns ->
-                    -- don't reintroduce edges to methods
-                    filter (not . isMethSN) ns
+                Just ns -> filter (not . isMethSN) ns
 
-        -- find ingoing edges
         findInEdges use_node =
             case (M.lookup use_node rev_child_smap) of
                 Nothing -> internalError ("findInEdges: " ++ ppReadable (use_node, M.toList rev_child_smap))
                 Just [] -> []
-                Just ns ->
-                    -- don't reintroduce edges to methods
-                    filter (not . isMethSN) ns
+                Just ns -> filter (not . isMethSN) ns
 
-        -- for each use of a given node in the parent schedule,
-        -- figure out whether to use Sched or Exec node
-        -- and lookup the outgoing edges and add them to the parent schedule
-        handleParentNode :: (SchedNode, [SchedNode]) -> SchedMap -> SchedMap
-        handleParentNode (pnode, uses) sched_map =
+        handleParentNode :: SchedMap -> (SchedNode, [SchedNode]) -> SchedMap
+        handleParentNode sched_map (pnode, uses) =
             let
-                handleUse :: SchedNode -> SchedMap -> SchedMap
-                handleUse use_node sched_map =
+                handleUse :: SchedMap -> SchedNode -> SchedMap
+                handleUse sched_map' use_node =
                     let outs = findOutEdges use_node
                         q_outs = map (qualifyChildSchedNode inst) outs
                         ins = findInEdges use_node
                         q_ins = map (qualifyChildSchedNode inst) ins
-                        edges = [(pnode, q_outs)] ++
+                        edges = (if null q_outs then [] else [(pnode, q_outs)]) ++
                                 [(q_in, [pnode]) | q_in <- q_ins]
-                        trace_dump =
-                            if (trace_mergesched)
-                            then trace("pnode: " ++ ppReadable pnode) $
-                                 trace("  uses: " ++ ppReadable use_node) $
-                                 trace("  ins: " ++ ppReadable ins) $
-                                 trace("  outs: " ++ ppReadable outs) $
-                                 trace("  edges: " ++ ppReadable edges)
-                            else id
-                    in
-                        trace_dump $
-                        M.unionWith (++) (M.fromListWith (++) edges) sched_map
-            in  foldr handleUse sched_map uses
+                    in if null edges
+                       then sched_map'
+                       else M.unionWith (++) (M.fromListWith (++) edges) sched_map'
+            in  foldl' handleUse sched_map uses
     in
-        foldr handleParentNode start_comb_smap parent_uses
+        foldl' handleParentNode start_comb_smap parent_uses
 
 
--- from the submodule whose edges should be merged with this SchedNode.
--- (Note that we merge an Exec node of a parent rule with the Sched and
--- Exec for the methods that the rule calls, not just the Exec.  This is
--- to account for the possibility that the method is called conditionally
--- inside the rule, and so the rule body must execute to compute whether
--- the method is scheduled -- so the rule must execute before anything
--- which depends on the scheduling of the method, such as the scheduling
--- of a less-urgent conflicting rule.)
-findUses :: ParentUseMap -> RdyMap -> String -> SchedNode -> [SchedNode]
-findUses use_map rdy_map inst snode =
-    let rId = getSchedNodeId snode
-        (pred_uses, body_uses) = findParentUses use_map (rId, inst)
-        convertUseToNode mId = if (isRdyId mId)
+findInstUses :: ParentUseMap -> RdyMap -> S.Set SchedNode -> String -> [(SchedNode, [SchedNode])]
+findInstUses use_map rdy_map curmod_own_nodes inst =
+    let convertUseToNode mId = if (isRdyId mId)
                                then [Sched (findRdyMeth rdy_map mId)]
-                               else [Sched mId, Exec mId] -- see comment
-        uses = if (isSchedNode snode)
-               then pred_uses
-               else body_uses
-    in  concatMap convertUseToNode uses
+                               else [Sched mId, Exec mId]
+        entries = M.findWithDefault [] inst use_map
+        mkNodes (rId, (pred_uses, body_uses)) =
+            let sn = Sched rId
+                en = Exec rId
+                s_item = if null pred_uses || not (sn `S.member` curmod_own_nodes)
+                         then []
+                         else [(sn, concatMap convertUseToNode pred_uses)]
+                e_item = if null body_uses || not (en `S.member` curmod_own_nodes)
+                         then []
+                         else [(en, concatMap convertUseToNode body_uses)]
+            in s_item ++ e_item
+    in concatMap mkNodes entries
 
 
 -- ===============
@@ -1856,12 +2077,10 @@ mkMethodOrderMap avis =
 
 -- ---------------
 
--- map from a submod instance name to a map from each rule/method in
--- the parent module to uses in the child module (pred uses, body uses)
+-- map from a submod instance name to the list of (ruleId, (pred uses, body uses))
+-- in the parent module that use that submodule instance
 type ParentUseModMap = M.Map String ParentUseMap
--- given (ruleId, instId), return the (sched uses, exec uses)
--- of that rule/method on that submodule instance
-type ParentUseMap = M.Map (AId, String) Uses
+type ParentUseMap = M.Map String [(AId, Uses)]
 -- The uses by a rule/method are (sched uses, exec uses)
 type Uses = ([AId], [AId])
 
@@ -1871,22 +2090,6 @@ findParentUseMap pumod_map mod =
         Just pumap -> pumap
         Nothing -> internalError ("SimExpand.findParentUseMap: cannot find " ++
                                   mod)
-
-findParentUses :: ParentUseMap -> (AId, String) -> Uses
-findParentUses use_map idx =
-    case M.lookup idx use_map of
-        Just uses -> uses
-        Nothing -> -- no entry means there are no uses of that rule with
-                   -- that module, so return empty uses
-                   -- XXX if we wanted some sanity checking, we could have
-                   -- XXX put in empty entries; but it would also slow down
-                   -- XXX lookup
-                   ([], [])
-{-
-             internalError ("SimExpand.findParentUses: cannot find " ++
-                                  ppReadable idx ++
-                                  ppReadable (M.toList use_map))
--}
 
 -- ---------------
 
@@ -1916,26 +2119,22 @@ mkParentUseMap parent_abi =
                               let rId = user_name uinfo,
                               let raw_uses = rUses defUseMap uinfo ]
 
-        -- convert a list of raw uses into a map for pairs (rId,inst)
-        cvtRawUses (rId, (pred_raw_uses, body_raw_uses)) map_so_far =
+        -- convert a list of raw uses into a map indexed by inst -> (rId -> Uses)
+        cvtRawUses map_so_far (rId, (pred_raw_uses, body_raw_uses)) =
             let
-                -- function for adding uses to an existing list
-                -- (the 2nd pair will be shorted, so start with it)
-                comb (as1, bs1) (as2, bs2) = ((as2 ++ as1), (bs2 ++ bs1))
-
-                cvtOnePredRawUse (inst,meth) m =
-                    M.insertWith comb (rId, getIdString inst) ([meth],[]) m
-                cvtOneBodyRawUse (inst,meth) m =
-                    M.insertWith comb (rId, getIdString inst) ([],[meth]) m
-
+                comb (as1, bs1) (as2, bs2) = (as2 ++ as1, bs2 ++ bs1)
+                insInst instStr u m =
+                    M.insertWith (M.unionWith comb) instStr (M.singleton rId u) m
+                cvtOnePredRawUse m (inst, meth) =
+                    insInst (getIdString inst) ([meth], []) m
+                cvtOneBodyRawUse m (inst, meth) =
+                    insInst (getIdString inst) ([], [meth]) m
                 map_with_pred_uses =
-                    foldr cvtOnePredRawUse map_so_far pred_raw_uses
-                map_with_all_uses =
-                    foldr cvtOneBodyRawUse map_with_pred_uses body_raw_uses
+                    foldl' cvtOnePredRawUse map_so_far pred_raw_uses
             in
-                map_with_all_uses
+                foldl' cvtOneBodyRawUse map_with_pred_uses body_raw_uses
 
-        rUseMap = foldr cvtRawUses M.empty raw_use_pairs
+        rUseMap = M.map M.toList $ foldl' cvtRawUses M.empty raw_use_pairs
     in
         rUseMap
 
@@ -2041,6 +2240,12 @@ cvtIfc (AIInout {}) = []
 
 
 -- ===============
+
+getABIMap :: String -> M.Map String ABinModInfo -> ABinModInfo
+getABIMap mod abi_map =
+    case M.lookup mod abi_map of
+        Just abi -> abi
+        Nothing -> internalError ("SimExpand.getABIMap: " ++ mod)
 
 getABI :: String -> [(String, ABinModInfo)] -> ABinModInfo
 getABI mod abis =

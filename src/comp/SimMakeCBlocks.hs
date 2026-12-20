@@ -100,32 +100,15 @@ simMakeCBlocks flags sim_system =
           in  M.fromList (map mkPair pkgs)
 
       -- ----------
-      -- build blocks
-
-      -- build the top package separately
-      top_pkg       = fromJust (M.lookup (ssys_top sim_system) pkg_map)
-      top_block    = onePackageToBlock flags name_map full_mmap sim_system top_pkg
-      top_block_id = sb_id top_block
-
-      -- build the rest
-      other_blocks  = [ onePackageToBlock flags name_map full_mmap sim_system pkg
-                      | pkg <- pkgs
-                      , pkg /= top_pkg
-                      ]
-
-      -- ----------
-      -- build schedules
-
       -- methods on the top-level module
+      top_pkg       = fromJust (M.lookup (ssys_top sim_system) pkg_map)
       top_methods   = sp_interface top_pkg
       (top_ameths, top_vmeths) = partition aIfaceHasAction top_methods
       top_vmeth_set = S.fromList $ concatMap aIfaceResIds top_vmeths
       top_ameth_set = S.fromList $ map aRuleName $ concatMap aIfaceRules top_ameths
 
-      -- input clocks to the top-level module
-      top_gates = [ gate | (AAI_Clock _ (Just gate)) <- sp_inputs top_pkg ]
-
-      -- action methods called in each rule
+      -- action methods called in each rule (needed both for modular segment codegen
+      -- inside onePackageToBlock and for top-level schedules)
       method_map = M.fromList $
                    [ ((p_name,m_name), sub_names)
                    | p <- pkgs
@@ -172,9 +155,28 @@ simMakeCBlocks flags sim_system =
                    ]
       call_map = M.fromList rule_calls
 
+      -- ----------
+      -- build blocks
+
+      -- build the top package separately
+      top_block    = onePackageToBlock flags name_map full_dmap full_mmap call_map sim_system top_pkg
+      top_block_id = sb_id top_block
+
+      -- build the rest
+      other_blocks  = [ onePackageToBlock flags name_map full_dmap full_mmap call_map sim_system pkg
+                      | pkg <- pkgs
+                      , pkg /= top_pkg
+                      ]
+
+      -- ----------
+      -- build schedules
+
+      -- input clocks to the top-level module
+      top_gates = [ gate | (AAI_Clock _ (Just gate)) <- sp_inputs top_pkg ]
+
       -- get and combine stmt lists for each clock edge
       stmt_infos =
-        map (mkScheduleStmts flags
+        map (mkScheduleStmts flags (ssys_mod_segments sim_system)
                  top_methods top_vmeth_set top_ameth_set top_gates
                  inst_map full_dmap full_mmap call_map)
             scheds
@@ -230,8 +232,8 @@ getExprIds in_sched def_map known ((ASDef _ id):es) =
 getExprIds in_sched def_map known (_:es) = getExprIds in_sched def_map known es
 
 -- Create the SimCCBlock for a SimPackage
-onePackageToBlock :: Flags -> NameMap -> ModMethMap -> SimSystem -> SimPackage -> SimCCBlock
-onePackageToBlock flags name_map full_meth_map ss pkg =
+onePackageToBlock :: Flags -> NameMap -> ModDefMap -> ModMethMap -> CallMap -> SimSystem -> SimPackage -> SimCCBlock
+onePackageToBlock flags name_map full_dmap full_meth_map call_map ss pkg =
   let
       -- ----------
       -- package fields
@@ -408,6 +410,107 @@ onePackageToBlock flags name_map full_meth_map ss pkg =
               | (AAI_Reset port_id, ResetArg _) <- getSimPackageInputs pkg ]
 
       -- ----------
+      -- Modular schedule segment functions (step_seg_k & step_reset_en)
+      mod_segs = M.findWithDefault [] class_name (ssys_mod_segments ss)
+      seg_rule_fns =
+          if null mod_segs
+          then []
+          else
+            let pkg_by_name = M.fromList [ (getModuleName p, p) | p <- M.elems (ssys_packages ss) ]
+                buildLocalInstMap prefix cur_pkg =
+                    let cur_name = getModuleName cur_pkg
+                        avis = M.elems (sp_state_instances cur_pkg)
+                        sub_entries = concatMap (\avi ->
+                            let inst_s = getIdString (avi_vname avi)
+                                full_p = if null prefix then inst_s else prefix ++ "." ++ inst_s
+                                m_name = getVNameString (vName (avi_vmi avi))
+                                child_rec = case M.lookup m_name pkg_by_name of
+                                              Just cp -> buildLocalInstMap full_p cp
+                                              Nothing -> []
+                            in (full_p, m_name) : child_rec) avis
+                    in (prefix, cur_name) : sub_entries
+                local_inst_map = M.fromList (buildLocalInstMap "" pkg)
+                isNotPrimLocal q m =
+                    let inst = if null q then getIdQualString m else q ++ "." ++ getIdQualString m
+                    in case M.lookup inst local_inst_map of
+                         Just x  -> not (isPrimitiveModule x)
+                         Nothing -> False
+                lookupLocalCalls r =
+                    let q = getIdQualString r
+                    in case M.lookup q local_inst_map >>= \m -> M.lookup m call_map >>= lookup (unQualId r) of
+                         Just cs -> filter (isNotPrimLocal q) cs
+                         Nothing -> []
+                mkSegFn seg =
+                    let fn_name = "step_seg_" ++ show (sms_seg_idx seg)
+                        me_inh_map = sms_me_inhibits seg
+                        m_set = sms_meth_set seg
+                        emitNode (Exec rid) =
+                            case parseModSegId rid of
+                              Just sub_k ->
+                                let sub_inst = getIdQualString rid
+                                in [SFSFunctionCall (setIdQualString emptyId sub_inst)
+                                                    ("step_seg_" ++ show sub_k) []]
+                              Nothing ->
+                                let wf = mkIdWillFire rid
+                                in [SFSCond (ASDef (ATBit 1) wf) [SFSRuleExec rid] []]
+                        emitNode (Sched qual_rid) =
+                            let bit_type  = ATBit 1
+                                cf        = mkIdCanFire qual_rid
+                                wf        = mkIdWillFire qual_rid
+                                unqual_wf = unQualId wf
+                                inst      = getIdQualString qual_rid
+                                modtype   = findInstMod local_inst_map inst
+                                dmap      = findModDef full_dmap modtype
+                                ids       = S.toList $ getExprIds True dmap S.empty [ASDef bit_type unqual_wf]
+                                defs      = tsortADefs $ map (findDef dmap) ids
+                                stmts     = map mkDefAssign defs
+                                scopeFn s = if null inst then s else addScope inst s
+                                qual_stmts0 = map scopeFn stmts
+                                me_inhibitors = M.findWithDefault [] qual_rid me_inh_map
+                                mkInhId i = if i `S.member` m_set then mkIdWillFire i else mkIdCanFire i
+                                inhibit_ids = map mkInhId me_inhibitors
+                                inhibit_expr = reduce PrimBOr (map (ASDef bit_type) inhibit_ids)
+                                addInh base_e =
+                                    case inhibit_expr of
+                                      []    -> base_e
+                                      [cfl] -> APrim dummy_id bit_type PrimBAnd
+                                                 [base_e, APrim dummy_id bit_type PrimBNot [cfl]]
+                                      _     -> internalError "mkSegFn: reduce produced >1"
+                                updCF (SFSAssign p i e) | i == cf = SFSAssign p i (addInh e)
+                                updCF d = d
+                                qual_stmts2 = map updCF qual_stmts0
+                                wf_rdys = [ (setIdQualString emptyId (getIdBaseString i_id), unQualId rm)
+                                          | (i_id, rm) <- concatMap (aMethCalls . adef_expr) defs
+                                          ]
+                                rl_rdys = [ (setIdBase m fsEmpty, unQualId (mkRdyId m))
+                                          | m <- lookupLocalCalls qual_rid
+                                          ]
+                                rdy_calls = [ scopeFn (SFSMethodCall obj rdy [])
+                                            | (obj, rdy) <- (nub rl_rdys) \\ wf_rdys
+                                            ]
+                            in rdy_calls ++ qual_stmts2
+                        body = stableOrdNub (concatMap emitNode (sms_nodes seg))
+                    in (mk_homeless_id fn_name, SimCCFn fn_name [] Nothing body)
+
+                -- Reset EN/WF flags for all Action/ActionValue methods of this module
+                -- and recursively for any modularized child instances.
+                own_meth_map = findModMeth full_meth_map class_name
+                own_en_wf_stmts =
+                    concat [ maybe [] (\v -> [SFSAssign True (vName_to_id v) aFalse]) men ++
+                             [ SFSAssign False (mkIdWillFire r) aFalse | r <- rs ]
+                           | (men, _, _, _, rs) <- M.elems own_meth_map
+                           ]
+                child_reset_stmts =
+                    [ SFSFunctionCall (avi_vname avi) "step_reset_en" []
+                    | avi <- raw_avis
+                    , let m_name = getVNameString (vName (avi_vmi avi))
+                    , M.member m_name (ssys_mod_segments ss)
+                    ]
+                reset_en_fn = (mk_homeless_id "step_reset_en",
+                               SimCCFn "step_reset_en" [] Nothing (own_en_wf_stmts ++ child_reset_stmts))
+            in [(Nothing, reset_en_fn : map mkSegFn mod_segs)]
+
+      -- ----------
       -- Put it all together
       sim_block  = SimCCBlock (M.findWithDefault 0 class_name name_map)
                               class_name
@@ -419,7 +522,7 @@ onePackageToBlock flags name_map full_meth_map ss pkg =
                               ports
                               pub_defs
                               pri_defs
-                              rule_fns
+                              (rule_fns ++ seg_rule_fns)
                               method_fns
                               reset_fns
                               task_defs
@@ -700,10 +803,11 @@ combineStmtGroups (SchedFns a1 b1 c1) (SchedFns a2 b2 c2) =
 
 -- Convert a SimSchedule into a map from clock edges to pairs of
 -- schedule statements and tick statements.
-mkScheduleStmts :: Flags -> [AIFace] -> S.Set AId -> S.Set AId -> [AId] ->
+mkScheduleStmts :: Flags -> M.Map String [SimModSegment] ->
+                   [AIFace] -> S.Set AId -> S.Set AId -> [AId] ->
                    InstModMap -> ModDefMap -> ModMethMap -> CallMap ->
                    SimSchedule -> SchedStmtMap
-mkScheduleStmts flags top_ifc top_vmeth_set top_ameth_set top_gates
+mkScheduleStmts flags mod_segs top_ifc top_vmeth_set top_ameth_set top_gates
                 inst_map full_def_map full_meth_map call_map sim_sched =
   let sched_order = ss_sched_order sim_sched
       disjoint_map = ss_disjoint_rules_db sim_sched
@@ -784,10 +888,27 @@ mkScheduleStmts flags top_ifc top_vmeth_set top_ameth_set top_gates
 
       schedule_enables = mapMaybe getEnWFPort schedule_methods
 
+      -- For modularized submodule instances referenced on this clock edge,
+      -- call step_reset_en() at the start of the cycle so local EN/WF flags are clean.
+      seg_insts_this_edge =
+          stableOrdNub [ getIdQualString rid
+                       | Exec rid <- edge_sched_order
+                       , isModSegId rid
+                       , let inst_s = getIdQualString rid
+                       , case M.lookup inst_s inst_map of
+                           Just m  -> M.member m mod_segs
+                           Nothing -> False
+                       ]
+      mod_reset_en_stmts =
+          [ addScope top_blk_name
+              (SFSFunctionCall (setIdQualString emptyId inst_s) "step_reset_en" [])
+          | inst_s <- seg_insts_this_edge
+          ]
+
       (pos_enable_stmts, neg_enable_stmts) =
           if (ss_posedge sim_sched)
-          then (buildEnWFZeroStmts schedule_enables, [])
-          else ([], buildEnWFZeroStmts schedule_enables)
+          then (buildEnWFZeroStmts schedule_enables ++ mod_reset_en_stmts, [])
+          else ([], buildEnWFZeroStmts schedule_enables ++ mod_reset_en_stmts)
 
       -- build the tick statements
       prims = concatMap (di_prims . snd) domain_infos
@@ -1024,20 +1145,26 @@ mkSchedStmts top_ifc top_vmeth_set top_ameth_set inst_map full_dmap
 mkSchedStmts top_ifc top_vmeth_set top_ameth_set inst_map full_dmap
              calls_by_rule gate_substs sched_conflicts sched_me_inhibits
              (Exec rid) =
-  if (rid `S.member` top_vmeth_set)
-  then mkValueMethodExecStmts top_ifc top_vmeth_set top_ameth_set
-                              inst_map full_dmap
-                              gate_substs sched_conflicts sched_me_inhibits
-                              rid
-  else if (rid `S.member` top_ameth_set)
-       then mkActionMethodExecStmts top_ifc top_vmeth_set top_ameth_set
-                                    inst_map
-                                    full_dmap gate_substs sched_conflicts
-                                    sched_me_inhibits rid
-       else mkRuleExecStmts top_ifc top_vmeth_set top_ameth_set
-                            inst_map full_dmap
-                            gate_substs sched_conflicts sched_me_inhibits
-                            rid
+  case parseModSegId rid of
+    Just k ->
+      let inst_s = getIdQualString rid
+      in [addScope top_blk_name
+            (SFSFunctionCall (setIdQualString emptyId inst_s) ("step_seg_" ++ show k) [])]
+    Nothing ->
+      if (rid `S.member` top_vmeth_set)
+      then mkValueMethodExecStmts top_ifc top_vmeth_set top_ameth_set
+                                  inst_map full_dmap
+                                  gate_substs sched_conflicts sched_me_inhibits
+                                  rid
+      else if (rid `S.member` top_ameth_set)
+           then mkActionMethodExecStmts top_ifc top_vmeth_set top_ameth_set
+                                        inst_map
+                                        full_dmap gate_substs sched_conflicts
+                                        sched_me_inhibits rid
+           else mkRuleExecStmts top_ifc top_vmeth_set top_ameth_set
+                                inst_map full_dmap
+                                gate_substs sched_conflicts sched_me_inhibits
+                                rid
 
 -- Make statements for determining if a value method is ready
 mkValueMethodSchedStmts :: [AIFace] -> S.Set AId -> S.Set AId ->
