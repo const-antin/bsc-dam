@@ -1186,9 +1186,37 @@ summarizeModuleCSI modName abi csi =
                                , isBoundaryRuleId r
                                ]
 
+                         -- Preserve CFFuncArbitraryChoice annotations on segment-to-segment edges
+                         -- so flattenCombSchedGraph can break foreign-function cycles identically
+                         -- to un-summarized schedules!
+                         raw_rrmap = csi_rule_rel_map csi
+                         isFFuncPair (Exec r1) (Exec r2) =
+                             case M.lookup (r1, r2) raw_rrmap of
+                               Just rri -> isFFuncRRI rri
+                               Nothing  -> False
+                         isFFuncPair _ _ = False
+                         ffuncRRI = RuleRelationInfo Nothing Nothing Nothing Nothing Nothing (Just CFFuncArbitraryChoice)
+                         seg_ffunc_entries =
+                             [ ((mkModSegId a_idx, mkModSegId b_idx), ffuncRRI)
+                             | (b_idx, _, us_b) <- indexedSegs
+                             , let edgesByPriorSeg =
+                                     foldl' (\m u ->
+                                               foldl' (\m' p ->
+                                                         case M.lookup p nodeToSeg of
+                                                           Just (Exec segA) ->
+                                                             case parseModSegId segA of
+                                                               Just a_idx | a_idx /= b_idx ->
+                                                                 M.insertWith (&&) a_idx (isFFuncPair p u) m'
+                                                               _ -> m'
+                                                           _ -> m')
+                                                      m (M.findWithDefault [] u smap))
+                                            M.empty us_b
+                             , (a_idx, True) <- M.toList edgesByPriorSeg
+                             ]
                          sum_rrmap =
-                             M.filterWithKey (\(r1, r2) _ -> isBoundaryRuleId r1 && isBoundaryRuleId r2)
-                                             (csi_rule_rel_map csi)
+                             M.union (M.fromList seg_ffunc_entries) $
+                               M.filterWithKey (\(r1, r2) _ -> isBoundaryRuleId r1 && isBoundaryRuleId r2)
+                                               raw_rrmap
 
                          -- Update each clock domain's di_rules, di_prims, and di_prim_resets
                          segsByDom = foldl' (\m (idx, domId, _) ->
