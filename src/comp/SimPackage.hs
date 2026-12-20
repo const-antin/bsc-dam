@@ -12,10 +12,14 @@ module SimPackage(
 
                   SimSchedule(..),
                   SimModSegment(..),
+                  SimModTick(..),
                   useModularSchedule,
                   mkModSegId,
                   parseModSegId,
                   isModSegId,
+                  mkModTickId,
+                  parseModTickId,
+                  isModTickId,
                   SchedNode(..), getSchedNodeId,
                   DisjointRulesDB,
 
@@ -110,6 +114,31 @@ isModSegId aid = case parseModSegId aid of
                    Just _  -> True
                    Nothing -> False
 
+data SimModTick =
+  SimModTick { smt_mod_name    :: String
+             , smt_dom_idx     :: Int
+             , smt_prims       :: [(AId, (AId, AClock))]
+             , smt_prim_resets :: [(AId, AId)]
+             }
+  deriving (Show)
+
+modTickPrefix :: String
+modTickPrefix = "__BSC_MOD_TICK_"
+
+mkModTickId :: Int -> AId
+mkModTickId idx = mk_homeless_id (modTickPrefix ++ show idx)
+
+parseModTickId :: AId -> Maybe Int
+parseModTickId aid =
+  case stripPrefix modTickPrefix (getIdBaseString aid) of
+    Just rest -> readMaybe rest
+    Nothing   -> Nothing
+
+isModTickId :: AId -> Bool
+isModTickId aid = case parseModTickId aid of
+                    Just _  -> True
+                    Nothing -> False
+
 data SimSystem =
   SimSystem { ssys_packages    :: PackageMap
             , ssys_schedules   :: [SimSchedule]
@@ -120,6 +149,7 @@ data SimSystem =
             , ssys_default_clk :: Maybe String
             , ssys_default_rst :: Maybe String
             , ssys_mod_segments :: M.Map String [SimModSegment]
+            , ssys_mod_ticks    :: M.Map String [SimModTick]
             }
   deriving (Show)
 

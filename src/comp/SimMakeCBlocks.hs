@@ -22,7 +22,7 @@ import SCC(tsort)
 import Util
 
 import Data.Maybe(mapMaybe, isJust, fromJust, fromMaybe, maybeToList)
-import Data.List(partition, nub, union, find, sortBy, sortOn, (\\))
+import Data.List(partition, nub, union, find, sortBy, sortOn, isPrefixOf, (\\))
 import qualified Data.Map as M
 import qualified Data.Set as S
 
@@ -155,15 +155,64 @@ simMakeCBlocks flags sim_system =
                    ]
       call_map = M.fromList rule_calls
 
+      -- Compute which modular tick domains actually have posedge / negedge ticks
+      -- so we never emit empty negedge schedules when no negedge prims exist.
+      mod_ticks_map = ssys_mod_ticks sim_system
+      pkg_by_name_all = M.fromList [ (getModuleName p, p) | p <- pkgs ]
+      buildLocalInstMapFor pkg0 =
+          let go prefix cur_pkg =
+                  let cur_name = getModuleName cur_pkg
+                      avis = M.elems (sp_state_instances cur_pkg)
+                      sub_entries = concatMap (\avi ->
+                          let inst_s = getIdString (avi_vname avi)
+                              full_p = if null prefix then inst_s else prefix ++ "." ++ inst_s
+                              m_name = getVNameString (vName (avi_vmi avi))
+                              child_rec = case M.lookup m_name pkg_by_name_all of
+                                            Just cp -> go full_p cp
+                                            Nothing -> []
+                          in (full_p, m_name) : child_rec) avis
+                  in (prefix, cur_name) : sub_entries
+          in M.fromList (go "" pkg0)
+      local_inst_maps = M.fromList [ (getModuleName p, buildLocalInstMapFor p) | p <- pkgs ]
+      mod_tick_edges :: M.Map (String, Int) (Bool, Bool)
+      mod_tick_edges =
+          M.fromList
+            [ ((m_name, smt_dom_idx mt), (checkEdge True m_name mt, checkEdge False m_name mt))
+            | (m_name, mts) <- M.toList mod_ticks_map
+            , mt <- mts
+            ]
+        where
+          checkEdge is_pos m_name mt =
+              let lim = M.findWithDefault M.empty m_name local_inst_maps
+              in any (primHasEdge is_pos lim) (smt_prims mt)
+          primHasEdge is_pos lim (p_inst, (p_port, _)) =
+              case parseModTickId p_port of
+                Just cdom ->
+                  let inst_name = getIdQualString p_inst
+                  in case M.lookup inst_name lim >>= \cm -> M.lookup (cm, cdom) mod_tick_edges of
+                       Just (hp, hn) -> if is_pos then hp else hn
+                       Nothing       -> False
+                Nothing ->
+                  let inst_name = getIdString p_inst
+                  in case M.lookup inst_name lim of
+                       Just pt ->
+                         case find (\(n,_,_,_) -> n == pt) primMap of
+                           Just (_,_,_,l) ->
+                             let tl = if is_pos then filter tickIsPos l else filter tickIsNeg l
+                                 pn = getIdBaseString p_port
+                             in any (\t -> tickElem t == pn) tl
+                           Nothing -> False
+                       Nothing -> False
+
       -- ----------
       -- build blocks
 
       -- build the top package separately
-      top_block    = onePackageToBlock flags name_map full_dmap full_mmap call_map sim_system top_pkg
+      top_block    = onePackageToBlock flags name_map full_dmap full_mmap call_map mod_tick_edges sim_system top_pkg
       top_block_id = sb_id top_block
 
       -- build the rest
-      other_blocks  = [ onePackageToBlock flags name_map full_dmap full_mmap call_map sim_system pkg
+      other_blocks  = [ onePackageToBlock flags name_map full_dmap full_mmap call_map mod_tick_edges sim_system pkg
                       | pkg <- pkgs
                       , pkg /= top_pkg
                       ]
@@ -176,7 +225,7 @@ simMakeCBlocks flags sim_system =
 
       -- get and combine stmt lists for each clock edge
       stmt_infos =
-        map (mkScheduleStmts flags (ssys_mod_segments sim_system)
+        map (mkScheduleStmts flags (ssys_mod_segments sim_system) mod_tick_edges
                  top_methods top_vmeth_set top_ameth_set top_gates
                  inst_map full_dmap full_mmap call_map)
             scheds
@@ -232,8 +281,9 @@ getExprIds in_sched def_map known ((ASDef _ id):es) =
 getExprIds in_sched def_map known (_:es) = getExprIds in_sched def_map known es
 
 -- Create the SimCCBlock for a SimPackage
-onePackageToBlock :: Flags -> NameMap -> ModDefMap -> ModMethMap -> CallMap -> SimSystem -> SimPackage -> SimCCBlock
-onePackageToBlock flags name_map full_dmap full_meth_map call_map ss pkg =
+onePackageToBlock :: Flags -> NameMap -> ModDefMap -> ModMethMap -> CallMap ->
+                     M.Map (String, Int) (Bool, Bool) -> SimSystem -> SimPackage -> SimCCBlock
+onePackageToBlock flags name_map full_dmap full_meth_map call_map mod_tick_edges ss pkg =
   let
       -- ----------
       -- package fields
@@ -508,7 +558,46 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map ss pkg =
                     ]
                 reset_en_fn = (mk_homeless_id "step_reset_en",
                                SimCCFn "step_reset_en" [] Nothing (own_en_wf_stmts ++ child_reset_stmts))
-            in [(Nothing, reset_en_fn : map mkSegFn mod_segs)]
+
+                -- Modular per-domain tick functions: step_tick_pos_<d>(), step_tick_neg_<d>(), step_rst_tick_<d>()
+                mod_ticks = M.findWithDefault [] class_name (ssys_mod_ticks ss)
+                mkLocalTickCall is_pos (p_inst, (p_port, _)) =
+                    case parseModTickId p_port of
+                      Just cdom ->
+                        let inst_name = getIdQualString p_inst
+                            has_e = case M.lookup inst_name local_inst_map >>= \cm -> M.lookup (cm, cdom) mod_tick_edges of
+                                      Just (hp, hn) -> if is_pos then hp else hn
+                                      Nothing       -> False
+                            fn = if is_pos then "step_tick_pos_" ++ show cdom else "step_tick_neg_" ++ show cdom
+                        in if has_e then [SFSFunctionCall p_inst fn []] else []
+                      Nothing ->
+                        case doTickCall mod_tick_edges is_pos local_inst_map (p_inst, (p_port, AClock aTrue aTrue)) of
+                          Just (_, calls) ->
+                            [ SFSFunctionCall obj (getIdBaseString mid) (args ++ [aTrue])
+                            | (obj, mid, args) <- calls
+                            ]
+                          Nothing -> []
+                mkLocalRstTickCall (p_inst, p_clk) =
+                    case parseModTickId p_clk of
+                      Just cdom -> SFSFunctionCall p_inst ("step_rst_tick_" ++ show cdom) []
+                      Nothing   -> SFSFunctionCall p_inst ("rst_tick_" ++ getIdBaseString p_clk) [aTrue]
+                mkTickFns mt =
+                    let d = smt_dom_idx mt
+                        pos_stmts = concatMap (mkLocalTickCall True) (smt_prims mt)
+                        neg_stmts = concatMap (mkLocalTickCall False) (smt_prims mt)
+                        rst_stmts = map mkLocalRstTickCall (smt_prim_resets mt)
+                        pos_fn = if null pos_stmts then []
+                                 else let fn = "step_tick_pos_" ++ show d
+                                      in [(mk_homeless_id fn, SimCCFn fn [] Nothing pos_stmts)]
+                        neg_fn = if null neg_stmts then []
+                                 else let fn = "step_tick_neg_" ++ show d
+                                      in [(mk_homeless_id fn, SimCCFn fn [] Nothing neg_stmts)]
+                        rst_fn = if null rst_stmts then []
+                                 else let fn = "step_rst_tick_" ++ show d
+                                      in [(mk_homeless_id fn, SimCCFn fn [] Nothing rst_stmts)]
+                    in pos_fn ++ neg_fn ++ rst_fn
+                tick_fns = concatMap mkTickFns mod_ticks
+            in [(Nothing, reset_en_fn : (map mkSegFn mod_segs ++ tick_fns))]
 
       -- ----------
       -- Put it all together
@@ -726,31 +815,47 @@ buildEnWFZeroStmts xs =
            ]
   where assign is_port i= addScope top_blk_name (SFSAssign is_port i aFalse)
 
-doTickCall :: Bool -> InstModMap -> (AId, (AId,AClock)) ->
+doTickCall :: M.Map (String, Int) (Bool, Bool) -> Bool -> InstModMap -> (AId, (AId,AClock)) ->
               Maybe (AClock, [(AId,AId,[AExpr])])
-doTickCall is_posedge inst_map (inst_id, (port, clk)) =
-  let inst_name = getIdString inst_id
-      port_name = getIdBaseString port
-      prim_type = case M.lookup inst_name inst_map of
-                    (Just t) -> t
-                    Nothing  -> internalError $ "unknown instance: " ++ inst_name
-      prim_entry = find (\(n,_,_,_) -> (n == prim_type)) primMap
-      tick_list =
-        case prim_entry of
-          (Just (_,_,_,l)) -> if is_posedge
-                              then filter tickIsPos l
-                              else filter tickIsNeg l
-          Nothing  -> internalError $ "unknown primitive: " ++ prim_type
-      port_tick = find (\t -> (tickElem t) == port_name) tick_list
-  in case port_tick of
-       (Just (Both _)) -> Just (clk, [(inst_id, port, [aSBool is_posedge])])
-       (Just (Pos _))  -> Just (clk, [(inst_id, port, [aTrue])])
-       (Just (Neg _))  -> Just (clk, [(inst_id, port, [aFalse])])
-       Nothing         -> Nothing
+doTickCall mod_tick_edges is_posedge inst_map (inst_id, (port, clk)) =
+  case parseModTickId port of
+    Just domIdx ->
+      let inst_name = getIdQualString inst_id
+          prim_type = case M.lookup inst_name inst_map of
+                        (Just t) -> t
+                        Nothing  -> internalError $ "unknown modular instance: " ++ inst_name
+          has_e = case M.lookup (prim_type, domIdx) mod_tick_edges of
+                    Just (hp, hn) -> if is_posedge then hp else hn
+                    Nothing       -> False
+          fn_name = if is_posedge
+                    then "step_tick_pos_" ++ show domIdx
+                    else "step_tick_neg_" ++ show domIdx
+      in if has_e
+         then Just (clk, [(inst_id, mk_homeless_id fn_name, [])])
+         else Nothing
+    Nothing ->
+      let inst_name = getIdString inst_id
+          port_name = getIdBaseString port
+          prim_type = case M.lookup inst_name inst_map of
+                        (Just t) -> t
+                        Nothing  -> internalError $ "unknown instance: " ++ inst_name
+          prim_entry = find (\(n,_,_,_) -> (n == prim_type)) primMap
+          tick_list =
+            case prim_entry of
+              (Just (_,_,_,l)) -> if is_posedge
+                                  then filter tickIsPos l
+                                  else filter tickIsNeg l
+              Nothing  -> internalError $ "unknown primitive: " ++ prim_type
+          port_tick = find (\t -> (tickElem t) == port_name) tick_list
+      in case port_tick of
+           (Just (Both _)) -> Just (clk, [(inst_id, port, [aSBool is_posedge])])
+           (Just (Pos _))  -> Just (clk, [(inst_id, port, [aTrue])])
+           (Just (Neg _))  -> Just (clk, [(inst_id, port, [aFalse])])
+           Nothing         -> Nothing
 
-buildTickStmts :: Bool -> InstModMap -> [(AId, (AId,AClock))] -> [SimCCFnStmt]
-buildTickStmts is_posedge inst_map prims =
-  let ticks = mapMaybe (doTickCall is_posedge inst_map) prims
+buildTickStmts :: M.Map (String, Int) (Bool, Bool) -> Bool -> InstModMap -> [(AId, (AId,AClock))] -> [SimCCFnStmt]
+buildTickStmts mod_tick_edges is_posedge inst_map prims =
+  let ticks = mapMaybe (doTickCall mod_tick_edges is_posedge inst_map) prims
       sorted_ticks = sortTickCalls ticks
   in  concatMap mkTickStmt sorted_ticks
 
@@ -804,10 +909,11 @@ combineStmtGroups (SchedFns a1 b1 c1) (SchedFns a2 b2 c2) =
 -- Convert a SimSchedule into a map from clock edges to pairs of
 -- schedule statements and tick statements.
 mkScheduleStmts :: Flags -> M.Map String [SimModSegment] ->
+                   M.Map (String, Int) (Bool, Bool) ->
                    [AIFace] -> S.Set AId -> S.Set AId -> [AId] ->
                    InstModMap -> ModDefMap -> ModMethMap -> CallMap ->
                    SimSchedule -> SchedStmtMap
-mkScheduleStmts flags mod_segs top_ifc top_vmeth_set top_ameth_set top_gates
+mkScheduleStmts flags mod_segs mod_tick_edges top_ifc top_vmeth_set top_ameth_set top_gates
                 inst_map full_def_map full_meth_map call_map sim_sched =
   let sched_order = ss_sched_order sim_sched
       disjoint_map = ss_disjoint_rules_db sim_sched
@@ -912,8 +1018,8 @@ mkScheduleStmts flags mod_segs top_ifc top_vmeth_set top_ameth_set top_gates
 
       -- build the tick statements
       prims = concatMap (di_prims . snd) domain_infos
-      pos_tick_stmts = buildTickStmts True inst_map prims
-      neg_tick_stmts = buildTickStmts False inst_map prims
+      pos_tick_stmts = buildTickStmts mod_tick_edges True inst_map prims
+      neg_tick_stmts = buildTickStmts mod_tick_edges False inst_map prims
 
       -- build the conditional reset tick stmts
       inst_clk_map = M.fromList [((i,c), ac) | (i,(c,ac)) <- prims]
@@ -1363,19 +1469,23 @@ mkRuleExecStmts top_ifc top_vmeth_set top_ameth_set inst_map full_dmap
 mkTickStmt :: (AClock, [(AId,AId,[AExpr])]) -> [SimCCFnStmt]
 mkTickStmt (clk, ticks) =
   let gate = aclock_gate clk
-      calls = [ SFSFunctionCall obj (getIdBaseString mid) (args ++ [gate])
-              | (obj,mid,args) <- ticks
-              ]
+      mkCall (obj, mid, args) =
+        let fn = getIdBaseString mid
+        in if isPrefixOf "step_tick_" fn
+           then SFSFunctionCall obj fn []
+           else SFSFunctionCall obj fn (args ++ [gate])
+      calls = map mkCall ticks
   in map (addScope top_blk_name) calls
 
 -- Create the SimCCFnStmt that corresponds to a group of reset tick
 -- calls for the primitives clocked by a clock.
 mkResetTickStmt :: [(AId,AId,AExpr)] -> SimCCFnStmt
 mkResetTickStmt prims =
-  let mname clk_id  = "rst_tick_" ++ getIdBaseString clk_id
-      calls = [ SFSFunctionCall obj (mname clk) [gate]
-              | (obj,clk,gate) <- prims
-              ]
+  let mkCall (obj, clk, gate) =
+        case parseModTickId clk of
+          Just domIdx -> SFSFunctionCall obj ("step_rst_tick_" ++ show domIdx) []
+          Nothing     -> SFSFunctionCall obj ("rst_tick_" ++ getIdBaseString clk) [gate]
+      calls = map mkCall prims
   in addScope top_blk_name (SFSResets calls)
 
 -- ===============

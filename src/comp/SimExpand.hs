@@ -109,8 +109,8 @@ simExpand errh flags topname fabis = do
                      guard (not (null x))
                      return x
 
-    (simscheds, mod_segs) <- simExpandSchedOpt useModularSchedule
-                                 modinfos_used_by_name hiermap instmap topname
+    (simscheds, mod_segs, mod_ticks) <- simExpandSchedOpt useModularSchedule
+                                            modinfos_used_by_name hiermap instmap topname
 
     return $ SimSystem { ssys_packages    = pkg_map
                        , ssys_schedules   = simscheds
@@ -121,6 +121,7 @@ simExpand errh flags topname fabis = do
                        , ssys_default_clk = top_clk
                        , ssys_default_rst = top_rst
                        , ssys_mod_segments = mod_segs
+                       , ssys_mod_ticks    = mod_ticks
                        }
 
 -- ===============
@@ -251,11 +252,11 @@ simExpandABin errh flags (abi,ver) = do
 simExpandSched :: [(String, (ABinModInfo,String))] -> HierMap -> InstModMap ->
                   String -> IO [SimSchedule]
 simExpandSched abis0 hiermap instmap topmod = do
-    (scheds, _) <- simExpandSchedOpt False abis0 hiermap instmap topmod
+    (scheds, _, _) <- simExpandSchedOpt False abis0 hiermap instmap topmod
     return scheds
 
 simExpandSchedOpt :: Bool -> [(String, (ABinModInfo,String))] -> HierMap -> InstModMap ->
-                     String -> IO ([SimSchedule], M.Map String [SimModSegment])
+                     String -> IO ([SimSchedule], M.Map String [SimModSegment], M.Map String [SimModTick])
 simExpandSchedOpt use_modular abis0 hiermap instmap topmod = do
 
     let abis = [ (n,mi) | (n,(mi,_)) <- abis0 ]
@@ -263,7 +264,7 @@ simExpandSchedOpt use_modular abis0 hiermap instmap topmod = do
     -- ----------
     -- merge the schedules
 
-    (combscheds_by_domain, mod_segs) -- :: ([(AClock, CombSchedInfo)], M.Map String [SimModSegment])
+    (combscheds_by_domain, mod_segs, mod_ticks)
         <- mergeSchedules use_modular abis hiermap instmap topmod
 
     -- ----------
@@ -316,7 +317,7 @@ simExpandSchedOpt use_modular abis0 hiermap instmap topmod = do
 
     let simscheds = pos_scheds
 
-    return (simscheds, mod_segs)
+    return (simscheds, mod_segs, mod_ticks)
 
 -- ---------------
 
@@ -727,7 +728,7 @@ substOutputClockInDomainInfo parent_clk child_clk parent_dom_info =
 -- ----------
 
 mergeSchedules :: Bool -> [(String, ABinModInfo)] -> HierMap -> InstModMap ->
-                  String -> IO ([(AClock, CombSchedInfo)], M.Map String [SimModSegment])
+                  String -> IO ([(AClock, CombSchedInfo)], M.Map String [SimModSegment], M.Map String [SimModTick])
 mergeSchedules use_modular abis hiermap instmap topmod = do
     -- ----------
     -- trace
@@ -745,8 +746,9 @@ mergeSchedules use_modular abis hiermap instmap topmod = do
         prim_set = S.fromList (map sb_name primBlocks)
         has_any_ffunc = any (hasFFuncArbitraryChoice . snd) abis
         pu_map = mkParentUseModMap abis
-        (smap, mod_segs) = combineSchedInfos use_modular topmod abi_map prim_set has_any_ffunc
-                                             hiermap instmap pu_map topmod (M.empty, M.empty)
+        (smap, mod_segs, mod_ticks) =
+            combineSchedInfos use_modular topmod abi_map prim_set has_any_ffunc
+                              hiermap instmap pu_map topmod (M.empty, M.empty, M.empty)
         combschedinfo = case (M.lookup topmod smap) of
                             Just (x, _) -> x
                             Nothing -> internalError "combschedinfo"
@@ -786,7 +788,7 @@ mergeSchedules use_modular abis hiermap instmap topmod = do
                                            (M.toList (csi_sched_map csi)) ]
         traceM ("merged domains = " ++ ppReadable domain_tuples)
 
-    return (res, mod_segs)
+    return (res, mod_segs, mod_ticks)
 
 -- ----
 
@@ -963,14 +965,15 @@ hasFFuncArbitraryChoice abi =
 
 type CSICacheMap = M.Map String (CombSchedInfo, ChildSchedCache)
 type ModSegMap   = M.Map String [SimModSegment]
+type ModTickMap  = M.Map String [SimModTick]
 
 -- Per-clock-domain modular schedule summarization:
 -- Partitions internal (non-method, non-clock-crossing) nodes of a module M
 -- into convex equivalence classes keyed by (DomainId, afterBoundarySet, beforeBoundarySet).
--- Each class becomes a single segment node Exec (__BSC_MOD_SEG_k) in M's summary,
--- preserving 100% of ordering, cycle detection, CDC domains, and ME-inhibitor semantics.
+-- Also collapses each clock domain's primitive ticks + reset ticks into a single
+-- modular tick token per clock domain (MOD_M::step_tick_pos/neg/rst_<domIdx>()).
 summarizeModuleCSI :: String -> ABinModInfo -> CombSchedInfo ->
-                      Maybe (CombSchedInfo, [SimModSegment])
+                      Maybe (CombSchedInfo, [SimModSegment], [SimModTick])
 summarizeModuleCSI modName abi csi =
     let apkg = abmi_apkg abi
         ifcs = apkg_interface apkg
@@ -1178,15 +1181,41 @@ summarizeModuleCSI modName abi csi =
                              M.filterWithKey (\(r1, r2) _ -> isBoundaryRuleId r1 && isBoundaryRuleId r2)
                                              (csi_rule_rel_map csi)
 
-                         -- Update each clock domain's di_rules to list its segments + any cc_rules
+                         -- Update each clock domain's di_rules, di_prims, and di_prim_resets
                          segsByDom = foldl' (\m (idx, domId, _) ->
                                                M.insertWith (++) domId [mkModSegId idx] m)
                                             M.empty (reverse indexedSegs)
-                         updateDI domId di =
-                             let domSegs = M.findWithDefault [] domId segsByDom
-                                 keptCC = filter (`S.member` cc_rules) (di_rules di)
-                             in di { di_rules = domSegs ++ keptCC }
-                         sum_dmap = M.mapWithKey updateDI dmap
+                         indexedDoms = zip [0..] (M.toList dmap)
+                         (sum_dmap_list, mod_ticks_rev) =
+                             foldl' (\(dacc, tacc) (domIdx, (domId, di)) ->
+                                       let domSegs = M.findWithDefault [] domId segsByDom
+                                           keptCC  = filter (`S.member` cc_rules) (di_rules di)
+                                           prims0  = di_prims di
+                                           rsts0   = di_prim_resets di
+                                           -- Collapse domain ticks into a single modular tick token
+                                           -- when there is at least one clock in the domain and
+                                           -- at least one primitive tick or reset tick.
+                                           (prims', rsts', tacc') =
+                                               case (di_clocks di, null prims0 && null rsts0) of
+                                                 (clk0:_, False) ->
+                                                   let tid = mkModTickId domIdx
+                                                       tok_prim = [(emptyId, (tid, clk0))]
+                                                       tok_rst  = if null rsts0 then [] else [(emptyId, tid)]
+                                                       mt = SimModTick { smt_mod_name    = modName
+                                                                       , smt_dom_idx     = domIdx
+                                                                       , smt_prims       = prims0
+                                                                       , smt_prim_resets = rsts0
+                                                                       }
+                                                   in (tok_prim, tok_rst, mt : tacc)
+                                                 _ -> (prims0, rsts0, tacc)
+                                           di' = di { di_rules       = domSegs ++ keptCC
+                                                    , di_prims       = prims'
+                                                    , di_prim_resets = rsts'
+                                                    }
+                                       in ((domId, di') : dacc, tacc'))
+                                    ([], []) indexedDoms
+                         sum_dmap = M.fromList sum_dmap_list
+                         mod_ticks = reverse mod_ticks_rev
 
                          sum_csi = CombSchedInfo {
                                        csi_conflicts = sum_conflicts,
@@ -1195,7 +1224,7 @@ summarizeModuleCSI modName abi csi =
                                        csi_rule_rel_map = sum_rrmap,
                                        csi_domain_info_map = sum_dmap
                                    }
-                     in Just (sum_csi, segs)
+                     in Just (sum_csi, segs, mod_ticks)
 
 -- (from which we'll just take the CSI associated with the top
 -- module type, but the others are in the map for merging along
@@ -1203,8 +1232,9 @@ summarizeModuleCSI modName abi csi =
 combineSchedInfos :: Bool -> String ->
                      M.Map String ABinModInfo -> S.Set String -> Bool ->
                      HierMap -> InstModMap -> ParentUseModMap ->
-                     String -> (CSICacheMap, ModSegMap) -> (CSICacheMap, ModSegMap)
-combineSchedInfos use_modular topmod abi_map prim_set has_any_ffunc hiermap instmap pu_map curmod (smap, segmap) =
+                     String -> (CSICacheMap, ModSegMap, ModTickMap) ->
+                     (CSICacheMap, ModSegMap, ModTickMap)
+combineSchedInfos use_modular topmod abi_map prim_set has_any_ffunc hiermap instmap pu_map curmod (smap, segmap, tickmap) =
     let
         -- the map for this module
         use_map = findParentUseMap pu_map curmod
@@ -1231,45 +1261,46 @@ combineSchedInfos use_modular topmod abi_map prim_set has_any_ffunc hiermap inst
                 Nothing -> internalError ("SimExpand.getAVInst: " ++
                                           "cannot find " ++ s)
 
-        finalizeCSI csi0 sm0 sgm0 =
+        finalizeCSI csi0 sm0 sgm0 tm0 =
             if use_modular && curmod /= topmod
             then case summarizeModuleCSI curmod curmod_abi csi0 of
-                   Just (sum_csi, segs) ->
+                   Just (sum_csi, segs, ticks) ->
                      let !cache = mkChildSchedCache curmod_abi sum_csi
-                     in (M.insert curmod (sum_csi, cache) sm0, M.insert curmod segs sgm0)
+                         tm1 = if null ticks then tm0 else M.insert curmod ticks tm0
+                     in (M.insert curmod (sum_csi, cache) sm0, M.insert curmod segs sgm0, tm1)
                    Nothing ->
                      let !cache = mkChildSchedCache curmod_abi csi0
-                     in (M.insert curmod (csi0, cache) sm0, sgm0)
+                     in (M.insert curmod (csi0, cache) sm0, sgm0, tm0)
             else
               let !cache = mkChildSchedCache curmod_abi csi0
-              in (M.insert curmod (csi0, cache) sm0, sgm0)
+              in (M.insert curmod (csi0, cache) sm0, sgm0, tm0)
     in
         case (M.lookup curmod smap) of
-          Just _ -> (smap, segmap)
+          Just _ -> (smap, segmap, tickmap)
           Nothing ->
             case (M.lookup curmod hiermap) of
               Nothing -> internalError ("combineSchedInfos: " ++ curmod)
               -- the noinline instances don't have schedule info,
               -- so it's okay to ignore them
-              Just ([],_) -> finalizeCSI curmod_csi smap segmap
+              Just ([],_) -> finalizeCSI curmod_csi smap segmap tickmap
               Just (insts, _) ->
                 let
-                    foldfunc :: (CombSchedInfo, CSICacheMap, ModSegMap) ->
+                    foldfunc :: (CombSchedInfo, CSICacheMap, ModSegMap, ModTickMap) ->
                                 (String, String) ->
-                                (CombSchedInfo, CSICacheMap, ModSegMap)
-                    foldfunc (!p_csi, !smap_acc, !segmap_acc) (inst, mod) =
+                                (CombSchedInfo, CSICacheMap, ModSegMap, ModTickMap)
+                    foldfunc (!p_csi, !smap_acc, !segmap_acc, !tickmap_acc) (inst, mod) =
                       if (mod `S.member` prim_set)
                       then
                         let !csi' = combinePrimClocks dom_id_map p_csi
                                                       inst (getAVInst inst)
                                                       mod
-                        in (csi', smap_acc, segmap_acc)
+                        in (csi', smap_acc, segmap_acc, tickmap_acc)
                       else
                         let s_abi = getABIMap mod abi_map
-                            (smap', segmap') =
+                            (smap', segmap', tickmap') =
                                 combineSchedInfos
                                     use_modular topmod abi_map prim_set has_any_ffunc
-                                    hiermap instmap pu_map mod (smap_acc, segmap_acc)
+                                    hiermap instmap pu_map mod (smap_acc, segmap_acc, tickmap_acc)
                             (s_csi, s_cache) = case (M.lookup mod smap') of
                                         Just x -> x
                                         Nothing ->
@@ -1278,11 +1309,11 @@ combineSchedInfos use_modular topmod abi_map prim_set has_any_ffunc hiermap inst
                                                          curmod_abi p_csi
                                                          inst (getAVInst inst)
                                                          s_abi s_csi s_cache
-                        in (csi', smap', segmap')
-                    (combined_csi, new_smap, new_segmap) =
-                        foldl' foldfunc (curmod_csi, smap, segmap) (reverse insts)
+                        in (csi', smap', segmap', tickmap')
+                    (combined_csi, new_smap, new_segmap, new_tickmap) =
+                        foldl' foldfunc (curmod_csi, smap, segmap, tickmap) (reverse insts)
                 in
-                    finalizeCSI combined_csi new_smap new_segmap
+                    finalizeCSI combined_csi new_smap new_segmap new_tickmap
 
 
 -- Given a module ABI, construct the initial CSI for the module,
