@@ -2,7 +2,7 @@
 module SimExpand ( simExpand, simExpandSched, simCheckPackage ) where
 
 import Data.Maybe (isNothing, isJust, catMaybes, mapMaybe, maybeToList)
-import Data.List (partition, union, nub, sort, sortBy, delete)
+import Data.List (partition, union, nub, sort, sortBy, delete, foldl')
 import Control.Monad (when, guard, msum {-, mapM_ -})
 import Debug.Trace
 import qualified Data.Map as M
