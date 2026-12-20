@@ -997,7 +997,7 @@ summarizeModuleCSI modName abi csi =
                M.member r rule_to_dom
         internal_count = length [ u | u <- M.keys smap, isInternalNode u ]
         boundary_count = M.size smap - internal_count
-    in if not all_ungated || internal_count < 2 || boundary_count > 512
+    in if not all_ungated || internal_count < 2 || boundary_count > 256
        then Nothing
        else
          let sorted_nodes = sort $ M.keys smap
@@ -1054,8 +1054,12 @@ summarizeModuleCSI modName abi csi =
                         [ (idx, domId, reverse (M.findWithDefault [] sig sigMapRev))
                         | (idx, sig@(domId, _, _)) <- zip [0..] sigOrder
                         ]
-                in if length indexedSegs >= internal_count
-                   then Nothing -- no compression gained
+                    segSigsByIdx = M.fromList
+                        [ (idx, (aft, bef))
+                        | (idx, (_, aft, bef)) <- zip [0..] sigOrder
+                        ]
+                in if length indexedSegs * 2 > internal_count
+                   then Nothing -- require at least 2x compression
                    else
                      let nodeToSeg = M.fromList
                              [ (u, Exec (mkModSegId idx))
@@ -1120,28 +1124,33 @@ summarizeModuleCSI modName abi csi =
                          all_me_inhibs = M.fromList (reverse revInhibs)
 
                          -- Ensure any cross-segment ME inhibitor (r1 in Seg_a inhibits r2 in Seg_b)
-                         -- adds the ordering edge Seg_a -> Seg_b into sum_smap so parent modules
-                         -- ALWAYS execute Seg_a before Seg_b! Since stepME follows sum_topo,
-                         -- these edges are strictly forward and can never create a local cycle.
+                         -- adds the ordering edge Seg_a -> Seg_b into sum_smap ONLY when it cannot
+                         -- create any new boundary-to-boundary path (after(a) <= after(b) &&
+                         -- before(b) <= before(a)). If any cross-segment ME pair violates this,
+                         -- fall back to standard flattening for this module (100% cycle-free & sound).
                          ruleToSegIdx = M.fromList
                              [ (getSchedNodeId u, idx)
                              | (idx, _, us) <- indexedSegs
                              , u <- us
                              ]
+                         isSafeMEEdge a_idx b_idx =
+                             case (M.lookup a_idx segSigsByIdx, M.lookup b_idx segSigsByIdx) of
+                               (Just (aftA, befA), Just (aftB, befB)) ->
+                                   IS.isSubsetOf aftA aftB && IS.isSubsetOf befB befA
+                               _ -> False
+                         crossSegMEPairs =
+                             [ (a_idx, b_idx)
+                             | (r2, r1s) <- M.toList all_me_inhibs
+                             , Just b_idx <- [M.lookup r2 ruleToSegIdx]
+                             , r1 <- r1s
+                             , Just a_idx <- [M.lookup r1 ruleToSegIdx]
+                             , a_idx /= b_idx
+                             ]
+                         allMEEdgesSafe = all (uncurry isSafeMEEdge) crossSegMEPairs
                          me_priors_by_seg =
-                             foldl' (\m (r2, r1s) ->
-                                       case M.lookup r2 ruleToSegIdx of
-                                         Nothing -> m
-                                         Just b_idx ->
-                                           let a_nodes = [ Exec (mkModSegId a_idx)
-                                                         | r1 <- r1s
-                                                         , Just a_idx <- [M.lookup r1 ruleToSegIdx]
-                                                         , a_idx /= b_idx
-                                                         ]
-                                           in if null a_nodes
-                                              then m
-                                              else M.insertWith (++) (Exec (mkModSegId b_idx)) a_nodes m)
-                                    M.empty (M.toList all_me_inhibs)
+                             foldl' (\m (a_idx, b_idx) ->
+                                       M.insertWith (++) (Exec (mkModSegId b_idx)) [Exec (mkModSegId a_idx)] m)
+                                    M.empty crossSegMEPairs
                          sum_smap_final = M.unionWith (\a b -> stableOrdNub (a ++ b)) me_priors_by_seg sum_smap
 
                          segs =
@@ -1224,7 +1233,9 @@ summarizeModuleCSI modName abi csi =
                                        csi_rule_rel_map = sum_rrmap,
                                        csi_domain_info_map = sum_dmap
                                    }
-                     in Just (sum_csi, segs, mod_ticks)
+                     in if not allMEEdgesSafe
+                        then Nothing
+                        else Just (sum_csi, segs, mod_ticks)
 
 -- (from which we'll just take the CSI associated with the top
 -- module type, but the others are in the map for merging along
