@@ -997,7 +997,8 @@ summarizeModuleCSI modName abi csi =
                M.member r rule_to_dom
         internal_count = length [ u | u <- M.keys smap, isInternalNode u ]
         boundary_count = M.size smap - internal_count
-    in if not all_ungated || internal_count < 2 || boundary_count > 256
+        has_ffunc = any isFFuncRRI (M.elems (csi_rule_rel_map csi))
+    in if not all_ungated || internal_count < 2 || boundary_count > 256 || has_ffunc
        then Nothing
        else
          let sorted_nodes = sort $ M.keys smap
