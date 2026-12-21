@@ -51,13 +51,20 @@ findReusedObjFiles flags name = do
 codeGenOptionDescr :: Flags -> Bool -> String
 codeGenOptionDescr flags is_top =
     let envOpts = unsafePerformIO $ do
-          noVcd   <- lookupEnv "BSC_NO_VCD"
+          mNoVcd  <- lookupEnv "BSC_NO_VCD"
+          mVcd    <- lookupEnv "BSC_VCD"
+          let noVcd = case (mNoVcd, mVcd) of
+                        (Just "0", _)     -> False
+                        (Just "false", _) -> False
+                        (_, Just "1")     -> False
+                        (_, Just "true")  -> False
+                        _                 -> True
           modSch  <- lookupEnv "BSC_MODULAR_SCHEDULE"
           dirtySk <- lookupEnv "BSC_DIRTY_SKIP"
           splitP  <- lookupEnv "BSC_SPLIT_MOD_PARTS"
           hotOpt  <- lookupEnv "BSC_SIM_OPT_HOT"
           return $
-            [ "no-vcd" | noVcd == Just "1" ] ++
+            [ "no-vcd" | noVcd ] ++
             [ "modular" | modSch == Just "1" ] ++
             [ "no-dirty" | dirtySk == Just "0" ] ++
             [ "split=" ++ s | Just s <- [splitP] ] ++

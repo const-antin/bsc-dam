@@ -1406,7 +1406,14 @@ genModuleC errh flags dumpnames time0 toplevel abis =
                     in dump errh flags time DFsimMakeCBlocks dumpnames simBlockInfo
                else dumpStr errh flags time DFsimMakeCBlocks dumpnames ""
 
-       noVcd <- fmap (== Just "1") (lookupEnv "BSC_NO_VCD")
+       mNoVcd <- lookupEnv "BSC_NO_VCD"
+       mVcd   <- lookupEnv "BSC_VCD"
+       let noVcd = case (mNoVcd, mVcd) of
+                     (Just "0", _)     -> False
+                     (Just "false", _) -> False
+                     (_, Just "1")     -> False
+                     (_, Just "true")  -> False
+                     _                 -> True
 
        blurb <- mkGenFileHeader flags
        logLock <- newMVar ()
