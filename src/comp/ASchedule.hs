@@ -485,6 +485,7 @@ type Step1Output =
      ARuleId -> ARuleId -> Bool,
      ARuleId -> ARuleId -> Bool,
      S.Set (ARuleId, ARuleId),
+     S.Set (ARuleId, ARuleId),
      Bool,
      [(RuleId, RuleId, [Conflicts])],
      [(ARuleId, ARuleId, [Conflicts])],
@@ -580,15 +581,14 @@ aSchedule_step1 errh flags prefix pps amod = do
           in if (rp1 == rule_name)
              then concat ip1
              else concat ip2
-      rule_order (n1,r1) (n2,r2) =
-          let i1 = rule_instance r1
-              i2 = rule_instance r2
-          in if i1 `isPrefixOf` i2
-             then LT
-             else if i2 `isPrefixOf` i1
-                  then GT
-                  else n1 `compare` n2
-      shuffled_rules = map (aRuleName . snd) $ sortBy rule_order $ zip [num_total..] rules_user
+      rule_order (n1,i1,_) (n2,i2,_) =
+          if i1 `isPrefixOf` i2
+          then LT
+          else if i2 `isPrefixOf` i1
+               then GT
+               else n1 `compare` n2
+      shuffled_rules = map (\(_,_,rid) -> rid) $ sortBy rule_order $
+                       zipWith (\n r -> (n, rule_instance r, aRuleName r)) [num_total..] rules_user
       -- put the me_rules first so they don't get put any later than needed
       sched_id_order = M.fromList $ (zip (ifcRuleNames ++ (map aRuleName rules_me)) [(0::Integer)..]) ++
                                     (zip shuffled_rules [num_total..] )
@@ -631,7 +631,8 @@ aSchedule_step1 errh flags prefix pps amod = do
   -- (if a compiler bug has led to divergence between the rule names
   -- and ids in the pragmas, then the user will see this message)
   let spids = extractSchedPragmaIds schedPragmas
-  let (_ {- goodids -}, badids) = partition (`elem` ruleNames) spids
+  let ruleNameSet = S.fromList ruleNames
+  let (_ {- goodids -}, badids) = partition (`S.member` ruleNameSet) spids
   when (not (null badids)) $
        convEM errh (errUnknownRules badids)
 
@@ -731,7 +732,7 @@ aSchedule_step1 errh flags prefix pps amod = do
 
   (cfConflictMap0, setToTestForStaticSchedule_cf, disjointState3) <-
       mkConflictMap flags disjointState2
-                    ruleMethodUseMap ncSetCF cf_or_disjoint
+                    ruleMethodUseMap ncSetCF cf_or_disjoint Nothing
 
   -- for better memory performance, force the computation
   deepseq (G.toList cfConflictMap0) $
@@ -750,7 +751,7 @@ aSchedule_step1 errh flags prefix pps amod = do
 
   (pcConflictMap0, setToTestForStaticSchedule_pc, disjointState4) <-
       mkConflictMap flags disjointState3
-                    ruleMethodUseMap ncSetPC cf_map_test
+                    ruleMethodUseMap ncSetPC cf_map_test (Just cfConflictMap0)
 
   -- for better memory performance, force the computation
   deepseq (G.toList pcConflictMap0) $
@@ -774,7 +775,7 @@ aSchedule_step1 errh flags prefix pps amod = do
       -- for methods and rules (just the method conflict edges)
   (scConflictMap0, setToTestForStaticSchedule_sc, disjointState5) <-
       mkConflictMap flags disjointState4
-                    ruleMethodUseMap ncSetSC pc_map_test
+                    ruleMethodUseMap ncSetSC pc_map_test (Just pcConflictMap0)
 
   -- for better memory performance, force the computation
   deepseq (G.toList scConflictMap0) $
@@ -863,7 +864,7 @@ aSchedule_step1 errh flags prefix pps amod = do
 
   do s <- get
      let rrdb1 = tr "ruleRelationDB" $
-                 mkRuleRelationDB ruleNames rule_disjoint
+                 mkRuleRelationDB ruleNames disjoint_set
                      cfConflictMap0 scConflictMap0
                      [] [] scConflictEdgesSP []
      put (s { sm_rule_relation_db = Just rrdb1 })
@@ -963,7 +964,7 @@ aSchedule_step1 errh flags prefix pps amod = do
 
   do s <- get
      let rrdb2 = tr "ruleRelationDB" $
-                 mkRuleRelationDB ruleNames rule_disjoint
+                 mkRuleRelationDB ruleNames disjoint_set
                      cfConflictMap0 scConflictMap0
                      resDrops' [] scConflictEdgesSP []
      put (s { sm_rule_relation_db = Just rrdb2 })
@@ -1035,9 +1036,8 @@ aSchedule_step1 errh flags prefix pps amod = do
       -- scGraph is a list of all rules (r1,r2) where r1 /= r2 and there
       -- is only a conflict from r1 to r2 (and not a conflict the other way)
       scGraph = tr "let scGraph" $
-          [(r,[r' | r' <- ruleNames, r' /= r,
-                          (r',r) `G.notMember` scConflictMapResources,
-                          (r,r') `G.member` scConflictMapResources])
+          [(r,[r' | r' <- G.neighbors scConflictMapResources r, r' /= r,
+                          (r',r) `G.notMember` scConflictMapResources])
               | r <- ruleNames]
 
       -- scGraph is going to be used to determine a static global TRS
@@ -1115,6 +1115,7 @@ aSchedule_step1 errh flags prefix pps amod = do
          , rule_disjoint
          , cf_rules_test
          , cf_or_disjoint
+         , disjoint_set
          , setToTestForStaticSchedule
          , dumpDOT
          , resDrops'
@@ -1148,6 +1149,7 @@ type Step2Output =
      RuleUsesMap,
      ARuleId -> ARuleId -> Bool,
      ARuleId -> ARuleId -> Bool,
+     S.Set (ARuleId, ARuleId),
      CSMap,
      [(CSNode, [CSNode])],
      Bool,
@@ -1176,6 +1178,7 @@ aSchedule_step2 errh flags prefix pps urgency_pairs amod ( scConflictMap0
                                                          , rule_disjoint
                                                          , cf_rules_test
                                                          , cf_or_disjoint
+                                                         , disjoint_set
                                                          , setToTestForStaticSchedule
                                                          , dumpDOT
                                                          , resDrops'
@@ -1209,7 +1212,7 @@ aSchedule_step2 errh flags prefix pps urgency_pairs amod ( scConflictMap0
 
   do s <- get
      let rrdb3 = tr "ruleRelationDB" $
-                 mkRuleRelationDB ruleNames rule_disjoint
+                 mkRuleRelationDB ruleNames disjoint_set
                      cfConflictMap0 scConflictMap0
                      resDrops' cycleDrops scConflictEdgesSP []
      put (s { sm_rule_relation_db = Just rrdb3 })
@@ -1222,7 +1225,7 @@ aSchedule_step2 errh flags prefix pps urgency_pairs amod ( scConflictMap0
   -- XXX not be needed, because those are in the final maps!
   let exclusive_rules_db =
           mkExclusiveRulesDB ruleNames ruleUseMap
-              rule_disjoint cf_rules_test
+              disjoint_set cf_rules_test
               cfConflictMapFinal scConflictMapFinal
               resDrops' cycleDrops scConflictEdgesSP
 
@@ -1242,9 +1245,8 @@ aSchedule_step2 errh flags prefix pps urgency_pairs amod ( scConflictMap0
       -- (r1,r2) in scGraphFinal <==>
       --     r2 must sequence before r1 (if they fire in the same cycle)
       scGraphFinal = tr "let scGraphFinal" $
-          [(r,[r' | r' <- G.vertices scConflictMapFinal, r' /= r,
-                    (r',r) `G.notMember` scConflictMapFinal,
-                    (r,r') `G.member` scConflictMapFinal])
+          [(r,[r' | r' <- G.neighbors scConflictMapFinal r, r' /= r,
+                    (r',r) `G.notMember` scConflictMapFinal])
               | r <- G.vertices scConflictMapFinal]
 
   -- dump scgraphFinal if flagged
@@ -1425,6 +1427,7 @@ aSchedule_step2 errh flags prefix pps urgency_pairs amod ( scConflictMap0
          , ruleUseMap
          , rule_disjoint
          , cf_or_disjoint
+         , disjoint_set
          , seq_map
          , seq_graph
          , dumpDOT
@@ -1460,6 +1463,7 @@ aSchedule_step3 errh flags prefix pps amod ( scConflictMap0
                                            , ruleUseMap
                                            , rule_disjoint
                                            , cf_or_disjoint
+                                           , disjoint_set
                                            , seq_map
                                            , seq_graph
                                            , dumpDOT
@@ -1691,7 +1695,7 @@ aSchedule_step3 errh flags prefix pps amod ( scConflictMap0
   -- XXX we should be able to pass just the final cf/sc maps to this function,
   -- XXX in place of the five separate maps/lists of conflicts
   let ruleRelationDB = tr "ruleRelationDB" $
-                       mkRuleRelationDB ruleNames rule_disjoint
+                       mkRuleRelationDB ruleNames disjoint_set
                            cfConflictMap0 scConflictMap0
                            resDrops' cycleDrops scConflictEdgesSP
                            (arb_earliness_edges ++ arb_earliness_ffunc_edges)
@@ -1801,27 +1805,25 @@ scheduleEsposito :: ConflictMap -> S.Set ARuleId -> [ARuleId] ->
 scheduleEsposito cmap_sc method_names rs =
     let
         -- is the "rule" a method
-        -- XXX we could avoid a lookup by tagging the Id with a property
         isMethod ruleid = ruleid `S.member` method_names
 
-        -- computes whether two rules conflict for the purposes of scheduling
-        -- Note: Conflicting methods which are at the same urgency level
-        --   should not have that conflict reflected in the WILL_FIRE signals.
-        --   It is reflected in the ifc annotations, leaving the urgency
-        --   decision to the caller.
-        rulesConflict r1 r2 =
-          if isMethod r1 && isMethod r2 then
-             False
-           else
-             (r1,r2) `G.member` cmap_sc &&
-             (r2,r1) `G.member` cmap_sc
-
-        foldfunc (res, rs_so_far) r =
-            let conflicts = [r' | r' <- rs_so_far, rulesConflict r r']
+        -- Maintain seenMap (rule -> index in rs) so we only inspect neighbors
+        -- in cmap_sc rather than scanning all previous rules (O(E log R) vs O(R^2 log R)).
+        -- Sorting matching neighbors by descending index preserves the exact
+        -- rs_so_far ordering of conflicts.
+        foldfunc (res, seenMap, idx) r =
+            let rIsMeth = isMethod r
+                cands = [ (i', r')
+                        | r' <- G.neighbors cmap_sc r
+                        , Just i' <- [M.lookup r' seenMap]
+                        , not (rIsMeth && isMethod r')
+                        , (r', r) `G.member` cmap_sc
+                        ]
+                conflicts = map snd $ sortBy (\a b -> compare (fst b) (fst a)) cands
                 res_for_r = (r, conflicts)
-            in  (res_for_r:res, r:rs_so_far)
+            in  (res_for_r:res, M.insert r idx seenMap, idx + (1 :: Int))
 
-        (conflicts_in_reverse, _) = foldl foldfunc ([], []) rs
+        (conflicts_in_reverse, _, _) = foldl' foldfunc ([], M.empty, 0) rs
     in
         reverse conflicts_in_reverse
 
@@ -1883,18 +1885,6 @@ warnAndRecordArbitraryEarliness
                      in filter isActionWithDiffArgs same_calls
                  _ -> []
 
-        -- Given rules r1 and r2, determine whether bsc is making a decision
-        -- in choosing which will fire before the other:
-        -- earliness is arbitrary if rules are not logically exclusive
-        -- and there was a CF conflict but no SC conflict either way
-        -- (we don't look for exclusivity, because that was accounted for
-        -- in cmap_cf, by removing conflict edges for disjoint rules)
-        -- XXX look to make sure a path didn't force the order
-        is_earliness_arbitrary r1 r2 =
-            (r1, r2) `G.member`    cmap_cf -- CF conflict and
-            && (r1, r2) `G.notMember` cmap_sc -- no SC conflict
-            && (r2, r1) `G.notMember` cmap_sc -- either way
-
         no_warn rid = let mr = M.lookup rid user_arules_map
                       in case mr of
                                  Just r -> (RPnoWarn `elem` (arule_pragmas r))
@@ -1919,26 +1909,6 @@ warnAndRecordArbitraryEarliness
         domain rid = do r <- M.lookup rid user_arules_map
                         wpClockDomain (arule_wprops r)
 
-        -- in the absence of having added foreign func edges to the
-        -- cfConflict graph to begin with, we check for orders now
-        has_task_order r1 r2 =
-            -- it has no order (and was not reported as arbitrary)
-            isNothing (G.lookup (r1, r2) cmap_cf)
-            -- and the reason for CF is not that the rules are exclusive
-            && not (rule_disjoint r1 r2)
-            -- and there are foreign funcs in both rules
-            -- XXX this does not account for disjoint conditions on the ffuncs
-            -- XXX nor does it exempt some functions, like $time
-            -- XXX nor does it handle the fact that a predicate use
-            -- XXX probably ought to imply an urgency edge.
-            -- XXX (This can be cleaned up when a better mechanism for
-            -- XXX importing ffuncs is added -- that allows indicating which
-            -- XXX funcs need to order with others?)
-            && rumRuleUsesFF rmap r1
-            && rumRuleUsesFF rmap r2
-            -- and the rules are in the same clock domain
-            && ((domain r1) == (domain r2))
-
         has_shadowing r1 r2 =
             let sc1 = (r1, r2) `G.member` cmap_sc
                 sc2 = (r2, r1) `G.member` cmap_sc
@@ -1955,12 +1925,36 @@ warnAndRecordArbitraryEarliness
              WActionShadowing (pString_r r_earlier) (pString_r r_later)
                  (map pfpString ms))
 
-        foldfunc r (edges, ffunc_edges, arb_msgs, shadow_msgs, rs_so_far) =
-            let arbs = filter (is_earliness_arbitrary r) rs_so_far
+        doWarnShadow = warnActionShadowing flags
+
+        -- Fold from earliest rule (reverse of reverse_earliness) maintaining:
+        --   seenMap:    rule -> index (for O(deg log R) neighbor lookup in exact order)
+        --   ffByDomain: domain -> list of earlier rules that use foreign functions
+        step (edges, ffunc_edges, arb_msgs, shadow_msgs, seenMap, ffByDomain, idx) r =
+            let cfNeighbors = [ (i', r2)
+                              | r2 <- G.neighbors cmap_cf r
+                              , Just i' <- [M.lookup r2 seenMap]
+                              ]
+                orderedCfNeighbors =
+                    map snd $ sortBy (\a b -> compare (fst b) (fst a)) cfNeighbors
+                arbs = [ r2 | r2 <- orderedCfNeighbors
+                            , (r, r2) `G.notMember` cmap_sc
+                            , (r2, r) `G.notMember` cmap_sc
+                       ]
                 new_arb_msgs = mapMaybe (warn_earliness_choice r) arbs
-                ffunc_arbs = filter (has_task_order r) rs_so_far
-                shadows = mapMaybe (has_shadowing r) rs_so_far
-                new_shadow_msgs = map warn_action_shadowing shadows
+                rUsesFF = rumRuleUsesFF rmap r
+                rDom = domain r
+                ffunc_arbs =
+                    if rUsesFF
+                    then [ r2 | r2 <- M.findWithDefault [] rDom ffByDomain
+                              , isNothing (G.lookup (r, r2) cmap_cf)
+                              , not (rule_disjoint r r2)
+                         ]
+                    else []
+                new_shadow_msgs =
+                    if doWarnShadow
+                    then map warn_action_shadowing (mapMaybe (has_shadowing r) orderedCfNeighbors)
+                    else []
                 new_edges =
                     -- r is the later rule, so create an edge that
                     -- says that r2 must execute before r
@@ -1969,18 +1963,24 @@ warnAndRecordArbitraryEarliness
                 new_ffunc_edges =
                     [(mkCSNExec sched_id_order r2, mkCSNExec sched_id_order r, CSE_Conflict [CFFuncArbitraryChoice])
                          | r2 <- ffunc_arbs ]
+                ffByDomain' =
+                    if rUsesFF
+                    then M.insertWith (++) rDom [r] ffByDomain
+                    else ffByDomain
             in  (new_edges ++ edges,
                  new_ffunc_edges ++ ffunc_edges,
                  new_arb_msgs ++ arb_msgs,
                  new_shadow_msgs ++ shadow_msgs,
-                 r:rs_so_far)
+                 M.insert r idx seenMap,
+                 ffByDomain',
+                 idx + (1 :: Int))
 
         -- this starts with the earliest rule
-        (edges, ffunc_edges, arb_msgs, shadow_msgs, _) =
-            foldr foldfunc ([],[],[],[],[]) reverse_earliness
+        (edges, ffunc_edges, arb_msgs, shadow_msgs, _, _, _) =
+            foldl' step ([],[],[],[],M.empty,M.empty,0) (reverse reverse_earliness)
 
         msgs = arb_msgs ++
-               if (warnActionShadowing flags) then shadow_msgs else []
+               if doWarnShadow then shadow_msgs else []
     in
         if (null msgs)
         then return (edges, ffunc_edges)
@@ -2300,30 +2300,23 @@ mkCSMap vs es =
 -- (which is OK for adding in arbitrary choice edges)
 addEdgesToCSGraph :: [(CSNode, CSNode, CSEdge)] ->
                      [(CSNode,[CSNode])] -> [(CSNode,[CSNode])]
+addEdgesToCSGraph [] cs_graph = cs_graph
 addEdgesToCSGraph new_map_edges cs_graph =
   let
       -- seq_graph has no edge type (thus fst2of3) and is in
       -- reverse order (thus swap) for better tsort results.
       -- the edges are also joined by src node (thus joinByFst)
       new_graph_edges = joinByFst (map (swap . fst2of3) new_map_edges)
-
-      -- XXX this looks inefficient
-      -- if this is useful, define it in Util.hs
-      -- some arbitrary edges may be duplicated, so we fastNub after ++
-      addEdges new_es old_es =
-          let addEdge :: (Ord a, Ord b) => (a,[b]) -> [(a,[b])] -> [(a,[b])]
-              addEdge new_e [] = [new_e]
-              addEdge new_e@(k1,vs1) (e@(k2,vs2):es) =
-                  if (k1 == k2)
-                  then ( (k1, fastNub (vs1 ++ vs2)) : es )
-                  else ( e : addEdge new_e es )
-          in  foldr addEdge old_es new_es
-
-      new_graph =
-          -- if new_edges is null, this will return cs_graph
-          addEdges new_graph_edges cs_graph
+      new_edges_map = M.fromList new_graph_edges
+      old_keys = S.fromList (map fst cs_graph)
+      updated_old =
+          [ case M.lookup k new_edges_map of
+              Nothing  -> e
+              Just vs1 -> (k, fastNub (vs1 ++ vs2))
+          | e@(k, vs2) <- cs_graph ]
+      extra_new = [ e | e@(k, _) <- new_graph_edges, S.notMember k old_keys ]
   in
-      new_graph
+      updated_old ++ extra_new
 
 
 checkCombinedGraphForCycles :: ErrorHandle ->
@@ -3140,101 +3133,98 @@ makeRuleMethodReachableMaps flags ifcRuleNames userRuleNames
 -- XXX both locations?
 makeRuleBetweenEdges :: RuleBetweenMap -> RuleMethodUseMap -> [ARuleId] -> SchedOrdMap ->
                         ([CSNode], [(CSNode, CSNode)])
-makeRuleBetweenEdges ruleBetweenMap ruleMethodUseMap ruleNames sched_id_order =
+makeRuleBetweenEdges ruleBetweenMap ruleMethodUseMap ruleNames sched_id_order
+  | M.null ruleBetweenMap = ([], [])
+  | otherwise =
     let
         -- when we create new nodes, we want to qualify the subrule by
         -- its instance
         qualifyRuleId inst rule = addToBase inst rule
 
-        -- avoid computing the same pair twice by folding over the list
-        checkOneRule :: [(ARuleId, (AExpr, M.Map AId [(AId, AExpr)]))] ->
-                        [(CSNode, [(CSNode, CSNode)])]
-        checkOneRule ((r1, (_, r1_usemap)):rest) =
-          let
-              r2s = map fst rest
+        -- Only instances that actually have entries in ruleBetweenMap can produce edges
+        rbInsts = S.fromList [ inst | (MethodId inst _, _) <- M.keys ruleBetweenMap ]
 
-              checkSecondRule :: ARuleId -> Maybe (CSNode, [(CSNode, CSNode)])
-              checkSecondRule r2 | (r1 == r2) = Nothing
-              checkSecondRule r2 =
-                let
-                    r2_usemap =
-                        case (M.lookup r2 ruleMethodUseMap) of
-                            Just (_, res) -> res
-                            Nothing -> internalError
-                                         ("makeRuleBetweenEdges: " ++
-                                          "r2_usemap: " ++ getIdString r2)
+        -- Filter each rule's usemap to only instances in rbInsts, and build
+        -- an inverted index inst -> [rule] to avoid O(R^2) pair iteration.
+        ruleList = M.toList ruleMethodUseMap
+        ruleToIdx = M.fromList (zip (map fst ruleList) [(0::Int)..])
+        rbRuleUses :: M.Map ARuleId (M.Map AId [(AId, AExpr)])
+        rbRuleUses = M.fromList
+            [ (r, filtered)
+            | (r, (_, umap)) <- ruleList
+            , let filtered = M.filterWithKey (\inst _ -> S.member inst rbInsts) umap
+            , not (M.null filtered)
+            ]
 
-                    checkOneInstance ::
-                        (AId, [(AId, AExpr)]) ->
-                        -- Left indicates (r1,r2), Right indicates (r2,r1)
-                        Maybe (Either ARuleId ARuleId)
-                    checkOneInstance (inst, methods1) =
-                        let
-                            -- to minimize the creation of new node,
-                            -- we just return the first rule
-                            lookupRule m1 m2 =
-                              case (M.lookup (m1,m2) ruleBetweenMap) of
-                                Just (r:_) -> Just (Left r)
-                                Nothing ->
-                                  case (M.lookup (m2,m1) ruleBetweenMap) of
-                                    Just (r:_) -> Just (Right r)
-                                    Nothing -> Nothing
-                                    Just [] ->
-                                        internalError ("lookupRule: " ++
-                                                       "no rules: " ++
-                                                       ppReadable (m2,m1))
-                                Just [] -> internalError ("lookupRule: " ++
-                                                          "no rules: " ++
-                                                          ppReadable (m1,m2))
-                            pairs =
-                              [ (m1, m2)
-                                  | let m_methods2 = M.lookup inst r2_usemap,
-                                    (Just methods2) <- [m_methods2],
-                                    (methId1, _) <- methods1,
-                                    (methId2, _) <- methods2,
-                                    methId1 /= methId2,
-                                    let m1 = MethodId inst methId1,
-                                    let m2 = MethodId inst methId2
-                              ]
-                            rules_between_one_instance =
-                                -- we've already checked for rules-between
-                                -- in opposite directions, so these will
-                                -- either be Left or Right (if any at all)
-                                mapMaybe (uncurry lookupRule) pairs
-                        in
-                            case rules_between_one_instance of
-                                ((Left r):_) ->
-                                    let r_qual = qualifyRuleId inst r
-                                    in  Just (Left r_qual)
-                                ((Right r):_) ->
-                                    let r_qual = qualifyRuleId inst r
-                                    in  Just (Right r_qual)
-                                [] -> Nothing
+        instToRules :: M.Map AId [ARuleId]
+        instToRules = foldl' (\m (r, umap) ->
+                                foldl' (\m' inst -> M.insertWith (++) inst [r] m')
+                                       m (M.keys umap))
+                             M.empty (M.toList rbRuleUses)
 
-                    rules_between_one_rule =
-                        mapMaybe checkOneInstance (M.toList r1_usemap)
-                in case rules_between_one_rule of
-                        ((Left r):_) ->
-                            let node = mkCSNExec_tmp r
-                                -- r1 before r before r2
-                                edges = [(mkCSNExec sched_id_order r1, node),
-                                         (node, mkCSNExec sched_id_order r2)]
-                            in  Just (node, edges)
-                        ((Right r):_) ->
-                            let node = mkCSNExec_tmp r
-                                -- r2 before r before r1
-                                edges = [(mkCSNExec sched_id_order r2, node),
-                                         (node, mkCSNExec sched_id_order r1)]
-                            in  Just (node, edges)
-                        [] -> Nothing
+        checkPair :: ARuleId -> M.Map AId [(AId, AExpr)] -> ARuleId -> Maybe (CSNode, [(CSNode, CSNode)])
+        checkPair r1 r1_usemap r2 =
+            let r2_usemap = M.findWithDefault M.empty r2 rbRuleUses
+                checkOneInstance (inst, methods1) =
+                    let lookupRule m1 m2 =
+                          case (M.lookup (m1,m2) ruleBetweenMap) of
+                            Just (r:_) -> Just (Left r)
+                            Nothing ->
+                              case (M.lookup (m2,m1) ruleBetweenMap) of
+                                Just (r:_) -> Just (Right r)
+                                Nothing -> Nothing
+                                Just [] ->
+                                    internalError ("lookupRule: " ++
+                                                   "no rules: " ++
+                                                   ppReadable (m2,m1))
+                            Just [] -> internalError ("lookupRule: " ++
+                                                      "no rules: " ++
+                                                      ppReadable (m1,m2))
+                        pairs =
+                          [ (m1, m2)
+                              | Just methods2 <- [M.lookup inst r2_usemap],
+                                (methId1, _) <- methods1,
+                                (methId2, _) <- methods2,
+                                methId1 /= methId2,
+                                let m1 = MethodId inst methId1,
+                                let m2 = MethodId inst methId2
+                          ]
+                        rules_between_one_instance =
+                            mapMaybe (uncurry lookupRule) pairs
+                    in  case rules_between_one_instance of
+                          ((Left r):_)  -> Just (Left (qualifyRuleId inst r))
+                          ((Right r):_) -> Just (Right (qualifyRuleId inst r))
+                          []            -> Nothing
+                rules_between_one_rule =
+                    mapMaybe checkOneInstance (M.toList r1_usemap)
+            in  case rules_between_one_rule of
+                  ((Left r):_) ->
+                      let node = mkCSNExec_tmp r
+                          edges = [(mkCSNExec sched_id_order r1, node),
+                                   (node, mkCSNExec sched_id_order r2)]
+                      in  Just (node, edges)
+                  ((Right r):_) ->
+                      let node = mkCSNExec_tmp r
+                          edges = [(mkCSNExec sched_id_order r2, node),
+                                   (node, mkCSNExec sched_id_order r1)]
+                      in  Just (node, edges)
+                  [] -> Nothing
 
-              r1_result = mapMaybe checkSecondRule r2s
-          in
-              r1_result ++ checkOneRule rest
-        checkOneRule [] = []
+        allResults =
+            [ res
+            | (r1, r1_usemap) <- M.toList rbRuleUses
+            , let idx1 = ruleToIdx M.! r1
+            , let candR2s = S.toList $ S.fromList
+                    [ r2
+                    | inst <- M.keys r1_usemap
+                    , r2 <- M.findWithDefault [] inst instToRules
+                    , (ruleToIdx M.! r2) > idx1
+                    ]
+            , r2 <- candR2s
+            , Just res <- [checkPair r1 r1_usemap r2]
+            ]
 
-        (new_nodes_dups, new_edgess) =
-            unzip $ checkOneRule (M.toList ruleMethodUseMap)
+        (new_nodes_dups, new_edgess) = unzip allResults
         new_edges = concat new_edgess
         new_nodes = fastNub new_nodes_dups
     in (new_nodes, new_edges)
@@ -3306,11 +3296,12 @@ findRuleBeforeMethods :: [ARuleId] -> [ARuleId] ->
 findRuleBeforeMethods ifcRuleNames userRuleNames
                       sub_schedinfo_map method_meth_map reachable_meth_map =
   let
+      userRuleNamesSet = S.fromList userRuleNames
       -- pair methods with the rules which must precede them
       rule_method_pairs = [ (m,[Left r])
                           | (n1,reachables) <- M.toList reachable_meth_map
                           , let r = getCSNId n1
-                          , r `elem` userRuleNames
+                          , r `S.member` userRuleNamesSet
                           , (m,_)  <- reachables
                           ]
 
@@ -3701,7 +3692,7 @@ errCascadedDomainCrossing a unsynced =
 -- rules that call methods with argumnets
 mkExclusiveRulesDB :: [Id] -- all rule identifiers
                    -> RuleUsesMap -- used to test if two rules have any method calls in common
-                   -> RuleDisjointTest -- function to test rule disjointness (for rules with methods in common)
+                   -> S.Set (ARuleId, ARuleId) -- precomputed disjoint rule pairs
                    -> RuleDisjointTest -- function to test if rules have been annotated conflict-free
                    -> ConflictMap -- CF conflict map
                    -> ConflictMap -- SC conflict map
@@ -3709,7 +3700,7 @@ mkExclusiveRulesDB :: [Id] -- all rule identifiers
                    -> [(Id,Id,[Conflicts])] -- conflicts from cycle dropping
                    -> [(Id,Id,[Conflicts])] -- conflicts from earliness priorities
                    -> ExclusiveRulesDB
-mkExclusiveRulesDB rule_names rule_uses_map are_disjoint are_cf cf_map sc_map
+mkExclusiveRulesDB rule_names rule_uses_map disjoint_set are_cf cf_map sc_map
                    res_drops cycle_drops earliness_drops =
   let
       rule_objs_map = rumToObjectMap rule_uses_map
@@ -3717,55 +3708,37 @@ mkExclusiveRulesDB rule_names rule_uses_map are_disjoint are_cf cf_map sc_map
           fromJustOrErr ("mkExclusiveRulesDB: getRuleObjUses: " ++ ppReadable r)
               (M.lookup r rule_objs_map)
 
-{-
-      -- for efficiency, this was moved into mkOneRule
-      share_uses r1 r2 = not (S.null (r1_uses `S.intersection` r2_uses))
-        where r1_uses = getRuleObjUses r1
-              r2_uses = getRuleObjUses r2
+      -- Index disjoint_set and conflict edge lists by first rule ID in O(E log R)
+      disj_adj :: M.Map ARuleId (S.Set ARuleId)
+      disj_adj = S.foldl' (\m (r1, r2) ->
+                             if r1 == r2
+                             then m
+                             else M.insertWith S.union r1 (S.singleton r2) m)
+                          M.empty disjoint_set
 
-      r1 `disjoint` r2 = share_uses r1 r2 && are_disjoint r1 r2
--}
+      mkDropAdj :: [(Id, Id, [Conflicts])] -> M.Map ARuleId (S.Set ARuleId)
+      mkDropAdj = foldl' (\m (r1, r2, _) -> M.insertWith S.union r1 (S.singleton r2) m) M.empty
 
-      r1 `excludes` r2 = -- are r1 and r2 exclusive?
-            let match_rule_names (r1',r2',_) = r1 == r1' && r2 == r2'
-                -- XXX lookup in sc_map only means that r1 affects something
-                -- XXX that r2 reads, not they are exclusive!
-                conflicts_sc = (r1,r2) `G.member` sc_map
-                conflicts_res = any match_rule_names res_drops
-                conflicts_cycle = any match_rule_names cycle_drops
-                conflicts_prio = any match_rule_names earliness_drops
-                -- we would need to do method-level analysis to figure out which
-                -- method calls can be marked exclusive for CF-annotated rules
-                -- method calls that are SBR are not exclusive (they just say "last caller wins")
-                -- and so they need primuxes even if the rules are marked CF
-                -- only method calls that are C can be treated as exclusive
-                -- (i.e. build the parallel mux because if the selects aren't exclusive the results are nonsense anyway)
-                -- forced_cf = are_cf r1 r2
-            in
-                -- we assume that the caller has already checked that:
-                -- not (r1 `disjoint` r2)
-                conflicts_sc || conflicts_res ||
-                conflicts_cycle || conflicts_prio
+      res_adj   = mkDropAdj res_drops
+      cycle_adj = mkDropAdj cycle_drops
+      prio_adj  = mkDropAdj earliness_drops
 
-      -- Note: to conserve memory, the second set of information excludes
-      -- values which also appear in the first set.  That is, the second
-      -- set records rules which are exclusive but not disjoint, and the
-      -- full set of exclusive rules is the union of the two sets.
+      rule_names_set = S.fromList rule_names
+
       mkOneRule r1 =
-          let
-              -- define this here, so that we don't keep looking up r1
-              -- XXX does this actually help? or is GHC smart enough to opt this?
-              r1_uses = getRuleObjUses r1
+          let r1_uses = getRuleObjUses r1
               shares_uses r2 =
-                  let r2_uses = getRuleObjUses r2
-                  in  not (S.null (r1_uses `S.intersection` r2_uses))
-              r1 `disjoint` r2 = shares_uses r2 && are_disjoint r1 r2
-
-              foldFunc (accum_ds, accum_es) r2
-                  | (r1 `disjoint` r2) = (S.insert r2 accum_ds, accum_es)
-                  | (r1 `excludes` r2) = (accum_ds, S.insert r2 accum_es)
-                  | otherwise          = (accum_ds, accum_es)
-              (ds, es) = foldl foldFunc (S.empty, S.empty) rule_names
+                  not (S.disjoint r1_uses (getRuleObjUses r2))
+              ds = S.filter (\r2 -> S.member r2 rule_names_set && shares_uses r2)
+                            (M.findWithDefault S.empty r1 disj_adj)
+              sc_set = maybe S.empty M.keysSet (G.getOutEdgeMap sc_map r1)
+              excl_all = S.intersection rule_names_set $
+                         S.unions [ sc_set
+                                  , M.findWithDefault S.empty r1 res_adj
+                                  , M.findWithDefault S.empty r1 cycle_adj
+                                  , M.findWithDefault S.empty r1 prio_adj
+                                  ]
+              es = S.difference excl_all ds
           in
               if (S.null ds && S.null es)
               then []
@@ -3780,59 +3753,84 @@ mkExclusiveRulesDB rule_names rule_uses_map are_disjoint are_cf cf_map sc_map
 -- User-requested rule relationship queries
 --
 
-mkRuleRelationDB :: [ARuleId] -> (ARuleId -> ARuleId -> Bool) ->
+mkRuleRelationDB :: [ARuleId] -> S.Set (ARuleId, ARuleId) ->
                     ConflictMap -> ConflictMap ->
                     [(ARuleId, ARuleId, [Conflicts])] ->
                     [(ARuleId, ARuleId, [Conflicts])] ->
                     [(ARuleId, ARuleId, [Conflicts])] ->
                     [(CSNode, CSNode, CSEdge)] ->
                     RuleRelationDB
-mkRuleRelationDB rule_names rule_disjoint cf_map sc_map
+mkRuleRelationDB rule_names disjoint_set cf_map sc_map
                  res_drops cycle_drops sched_pragma_drops arb_edges =
   let
+      rule_names_set = S.fromList rule_names
+      inRules (r1, r2) = S.member r1 rule_names_set && S.member r2 rule_names_set
+
+      dset = S.filter (\(r1, r2) -> r1 /= r2 && inRules (r1, r2)) disjoint_set
+
+      extractOne (r1, r2) [c] = c
+      extractOne (r1, r2) cs =
+          internalError ("mkRuleRelationDB: " ++
+                         "expected one edge: " ++
+                         ppReadable (r1, r2, cs))
+
+      -- Preserve 'find' semantics (first occurrence wins) when building from edge lists
+      insertFirst :: (RuleRelationInfo -> Conflicts -> RuleRelationInfo) ->
+                     M.Map (ARuleId, ARuleId) RuleRelationInfo ->
+                     [(ARuleId, ARuleId, [Conflicts])] ->
+                     M.Map (ARuleId, ARuleId) RuleRelationInfo
+      insertFirst upd m0 edges =
+          let firstMap = foldl' (\acc (r1, r2, cs) ->
+                                   let k = (r1, r2)
+                                   in  if inRules k && not (M.member k acc)
+                                       then M.insert k (extractOne k cs) acc
+                                       else acc)
+                                M.empty edges
+          in  M.foldlWithKey'
+                (\m k c -> M.alter (\mv -> Just (upd (fromMaybe defaultRuleRelationship mv) c)) k m)
+                m0 firstMap
+
+      addUseMap :: (RuleRelationInfo -> Conflicts -> RuleRelationInfo) ->
+                   M.Map (ARuleId, ARuleId) RuleRelationInfo ->
+                   ConflictMap ->
+                   M.Map (ARuleId, ARuleId) RuleRelationInfo
+      addUseMap upd m0 gmap =
+          foldl' (\m (r1, ns) ->
+                    if S.notMember r1 rule_names_set
+                    then m
+                    else foldl' (\m' (r2, cs) ->
+                                   if S.notMember r2 rule_names_set
+                                   then m'
+                                   else case getUseConflict cs of
+                                          Just c ->
+                                            M.alter (\mv -> Just (upd (fromMaybe defaultRuleRelationship mv) c))
+                                                    (r1, r2) m'
+                                          Nothing -> m')
+                                m ns)
+                 m0 (G.toList gmap)
+
+      convEdgeConflict (CSE_Conflict [c]) = c
+      convEdgeConflict (CSE_Conflict cs) =
+          internalError("mkRuleRelationDB: expected one CS edge: " ++
+                        ppReadable cs)
+      convEdgeConflict cse =
+          internalError("mkRuleRelationDB: expected CS conflict edge: "
+                        ++ ppReadable cse)
+
       arb_map :: M.Map (ARuleId, ARuleId) Conflicts
-      arb_map =
-          let convEdgeConflict (CSE_Conflict [c]) = c
-              convEdgeConflict (CSE_Conflict cs) =
-                  internalError("mkRuleRelationDB: expected one CS edge: " ++
-                                ppReadable cs)
-              convEdgeConflict cse =
-                  internalError("mkRuleRelationDB: expected CS conflict edge: "
-                                ++ ppReadable cse)
-              convEdge (csn1, csn2, cse) =
-                  ((getCSNId csn1, getCSNId csn2), convEdgeConflict cse)
-          in  M.fromList (map convEdge arb_edges)
+      arb_map = M.fromList [ ((getCSNId csn1, getCSNId csn2), convEdgeConflict cse)
+                           | (csn1, csn2, cse) <- arb_edges
+                           , inRules (getCSNId csn1, getCSNId csn2) ]
 
-      getPairInfo rule1 rule2 =
-          let
-              -- extract a conflict from a (r, r', conf) list
-              -- (assume that each edge is a list of one conflict)
-              get_conflict db =
-                  let match_rule_names (r1',r2',_) =
-                          rule1 == r1' && rule2 == r2'
-                      extractOne [c] = c
-                      extractOne cs =
-                          internalError ("mkRuleRelationDB: " ++
-                                         "expected one edge: " ++
-                                         ppReadable (rule1, rule2, cs))
-                  in  fmap (extractOne . thd) (find match_rule_names db)
-
-              info = RuleRelationInfo {
-                       mCF = lookupUseConflict (rule1,rule2) cf_map
-                     , mSC = lookupUseConflict (rule1,rule2) sc_map
-                     , mRes = get_conflict res_drops
-                     , mCycle = get_conflict cycle_drops
-                     , mPragma = get_conflict sched_pragma_drops
-                     , mArb = M.lookup (rule1, rule2) arb_map
-                     }
-              minfo = if (info /= defaultRuleRelationship)
-                      then (Just info)
-                      else Nothing
-          in ((rule1,rule2), rule1 `rule_disjoint` rule2, minfo)
-
-      infos = [ getPairInfo r1 r2 | r1 <- rule_names, r2 <- rule_names ]
-
-  in rrdbFromList infos
+      cmap1 = addUseMap (\r c -> r { mCF = Just c }) M.empty cf_map
+      cmap2 = addUseMap (\r c -> r { mSC = Just c }) cmap1 sc_map
+      cmap3 = insertFirst (\r c -> r { mRes = Just c }) cmap2 res_drops
+      cmap4 = insertFirst (\r c -> r { mCycle = Just c }) cmap3 cycle_drops
+      cmap5 = insertFirst (\r c -> r { mPragma = Just c }) cmap4 sched_pragma_drops
+      cmap6 = M.foldlWithKey'
+                (\m k c -> M.alter (\mv -> Just ((fromMaybe defaultRuleRelationship mv) { mArb = Just c })) k m)
+                cmap5 arb_map
+  in RuleRelationDB dset cmap6
 
 doQueries :: ErrorHandle -> Flags -> [ARuleId] -> RuleRelationDB -> IO ()
 doQueries errh flags rule_names relationDB =
@@ -3908,19 +3906,67 @@ doQueries errh flags rule_names relationDB =
 
 mkConflictMap :: Flags -> DisjointTestState ->
                  RuleMethodUseMap -> NoConflictSet -> RuleDisjointTest ->
+                 Maybe ConflictMap ->
                  SM (ConflictMap, S.Set (ARuleId, ARuleId), DisjointTestState)
-mkConflictMap flags dtstate rule_meth_map ncset ignore_conflicts =
+mkConflictMap flags dtstate rule_meth_map ncset@(NoConflictSet ncSet) ignore_conflicts mPrevMap =
     let
-        checkOneUse :: AExpr -> AExpr ->
+        -- Method-level inverted index: (obj, meth) -> rules calling non-RDY meth on obj.
+        -- Only built when mPrevMap is Nothing. This avoids pairing rules that only call
+        -- conflict-free methods on a shared object (e.g. 1000 readers of a shared Reg._read).
+        objMethToRules :: M.Map AId (M.Map AId [ARuleId])
+        objMethToRules =
+            case mPrevMap of
+              Just _  -> M.empty
+              Nothing ->
+                foldl' (\m (r, (_, umap)) ->
+                          M.foldlWithKey'
+                            (\m' obj meths ->
+                               let nonRdy = [ mId | (mId, _) <- meths, not (isRdyId mId) ]
+                               in  if null nonRdy
+                                   then m'
+                                   else M.insertWith (M.unionWith (++)) obj
+                                          (M.fromListWith (++) [ (mId, [r]) | mId <- nonRdy ])
+                                          m')
+                            m umap)
+                       M.empty (M.toList rule_meth_map)
+
+        -- Precompute for each (obj, m1) the set of rules calling any m2 that conflicts with m1.
+        conflictingRulesForObjMeth :: M.Map (AId, AId) [ARuleId]
+        conflictingRulesForObjMeth =
+            case mPrevMap of
+              Just _  -> M.empty
+              Nothing ->
+                M.foldlWithKey'
+                  (\acc obj methMap ->
+                     let methList = M.toList methMap
+                     in  foldl' (\acc' (m1, _) ->
+                                   let id1 = MethodId obj m1
+                                       rs = concat [ rs2
+                                                   | (m2, rs2) <- methList
+                                                   , not ((id1, MethodId obj m2) `S.member` ncSet)
+                                                   ]
+                                   in  if null rs
+                                       then acc'
+                                       else M.insert (obj, m1) rs acc')
+                                acc methList)
+                  M.empty objMethToRules
+
+        checkOneUse :: ARuleId -> ARuleId -> AExpr -> AExpr ->
                        ([(MethodId, MethodId)], Bool, DisjointTestState) ->
                        ((MethodId, AExpr), (MethodId, AExpr)) ->
                        SM ([(MethodId, MethodId)], Bool, DisjointTestState)
-        checkOneUse p1 p2 (cs, b, dts) ((m1,c1), (m2,c2)) = do
-          (res, dts') <- convIO $ checkDisjointExprWithCtx dts p1 p2 c1 c2
-          case res of
-            Just True -> return (cs, True, dts')
-            _ -> let cs' = ((m1,m2):cs)
-                           in  return (cs', b, dts')
+        checkOneUse r1 r2 p1 p2 (cs, b, dts) ((m1,c1), (m2,c2))
+          -- When both call conditions are True and r1 /= r2, (p1 && True, p2 && True)
+          -- is just (p1, p2), which was already proven non-disjoint by genDisjointSet
+          -- (since ignore_conflicts returned False).
+          | isTrue c1 && isTrue c2 && r1 /= r2 =
+              return ((m1, m2) : cs, b, dts)
+          | otherwise = do
+              (res, dts') <- convIO $ checkDisjointExprWithCtx dts p1 p2 c1 c2
+              case res of
+                Just True -> return (cs, True, dts')
+                _ -> let cs' = ((m1,m2):cs)
+                     in  return (cs', b, dts')
 
         checkUses ::
           (ARuleId, (AExpr, MethodIdMap)) ->
@@ -3940,7 +3986,7 @@ mkConflictMap flags dtstate rule_meth_map ncset ignore_conflicts =
                            es' = ((rule2, [CUse cs']):es)
                        in  return (es', igns, dts)
                   else do (cs', ignored, dts')
-                              <- foldM (checkOneUse p1 p2) ([], False, dts) cs
+                              <- foldM (checkOneUse rule1 rule2 p1 p2) ([], False, dts) cs
                           let igns' = if ignored
                                       then S.insert (rule1, rule2) igns
                                       else igns
@@ -3949,12 +3995,26 @@ mkConflictMap flags dtstate rule_meth_map ncset ignore_conflicts =
                             else let es' = ((rule2, [CUse (reverse cs')]):es)
                                  in  return (es', igns', dts')
 
+        candRule2s :: ARuleId -> MethodIdMap -> [(ARuleId, (AExpr, MethodIdMap))]
+        candRule2s rule1 usemap1 =
+            let r2Ids = case mPrevMap of
+                          Just prevMap -> G.neighbors prevMap rule1
+                          Nothing ->
+                            S.toList $ S.fromList
+                              [ r2
+                              | (obj, meths1) <- M.toList usemap1
+                              , (m1, _) <- meths1
+                              , not (isRdyId m1)
+                              , r2 <- M.findWithDefault [] (obj, m1) conflictingRulesForObjMeth
+                              ]
+            in  [ (r2, v2) | r2 <- r2Ids, Just v2 <- [M.lookup r2 rule_meth_map] ]
+
         checkRule ::
           ([(ARuleId, [(ARuleId, [Conflicts])])], S.Set (ARuleId, ARuleId), DisjointTestState) ->
           (ARuleId, (AExpr, MethodIdMap)) ->
           SM ([(ARuleId, [(ARuleId, [Conflicts])])], S.Set (ARuleId, ARuleId), DisjointTestState)
         checkRule (ps, igns, dts) ru@(rule1, (p1, usemap1)) = do
-          (es, igns', dts') <- foldM (checkUses ru) ([], igns, dts) (M.toList rule_meth_map)
+          (es, igns', dts') <- foldM (checkUses ru) ([], igns, dts) (candRule2s rule1 usemap1)
           let ps' = ((rule1, es):ps)
           return (ps', igns', dts')
     in
@@ -4073,13 +4133,16 @@ flattenUrgencyMap moduleId umap =
         -- than reverse the output of tsort, we get urgency order for
         -- unconstrained rules in the order in which they appeared in
         -- the code.
-        ugraph = [(r, [r' | r' <- vs,
-                            r' /= r,
-                            -- let's try making the graph in the
-                            -- opposite direction
-                            -- (r,r') `G.member` umap])
-                           (r',r) `G.member` umap])
-                    | r <- vs]
+        -- Build transposed adjacency map in O((V + E) log V) preserving exact
+        -- ascending 'vs' order for each vertex's predecessor list.
+        revMap = foldl' (\m (r', ns) ->
+                            foldl' (\m' (r, _) ->
+                                      if r' /= r
+                                      then M.insertWith (++) r [r'] m'
+                                      else m')
+                                   m ns)
+                        M.empty (G.toList umap)
+        ugraph = [(r, reverse (M.findWithDefault [] r revMap)) | r <- vs]
 
     in
         -- tsort returns either an error or
@@ -4523,119 +4586,120 @@ verifyStaticScheduleTwoRules ::
 verifyStaticScheduleTwoRules errh flags gen_backend moduleId
                              ruleBetweenMap ruleMethodUseMap
                              ruleNames erdb cf_rules_test setToTest
-                             reachmap seq_map seq_graph sched_id_order =
+                             reachmap seq_map seq_graph sched_id_order
+  | M.null ruleBetweenMap = return (gen_backend, [])
+  | otherwise =
     let
-        -- avoid duplicate messages by applying to a whole list
-        checkOneRule ::
-            [(ARuleId, (AExpr, M.Map AId [(AId, AExpr)]))] ->
+        rbInsts = S.fromList [ inst | (MethodId inst _, _) <- M.keys ruleBetweenMap ]
+
+        ruleList = M.toList ruleMethodUseMap
+        ruleToIdx = M.fromList (zip (map fst ruleList) [(0::Int)..])
+        rbRuleUses :: M.Map ARuleId (M.Map AId [(AId, AExpr)])
+        rbRuleUses = M.fromList
+            [ (r, filtered)
+            | (r, (_, umap)) <- ruleList
+            , let filtered = M.filterWithKey (\inst _ -> S.member inst rbInsts) umap
+            , not (M.null filtered)
+            ]
+
+        instToRules :: M.Map AId [ARuleId]
+        instToRules = foldl' (\m (r, umap) ->
+                                foldl' (\m' inst -> M.insertWith (++) inst [r] m')
+                                       m (M.keys umap))
+                             M.empty (M.toList rbRuleUses)
+
+        excl_or_cf r1 r2 = areRulesExclusive erdb r1 r2 ||
+                           cf_rules_test r1 r2
+
+        checkPair ::
+            ARuleId -> M.Map AId [(AId, AExpr)] -> ARuleId ->
             [Either EMsg (ARuleId, ARuleId, [(MethodId, MethodId)])]
-        checkOneRule ((r1, (_, r1_usemap)):rest) =
-          let
-              r2s = map fst rest
+        checkPair r1 r1_usemap r2
+          | (r1 == r2) ||
+            not ((excl_or_cf r1 r2) || (S.member (r1, r2) setToTest)) = []
+          | otherwise =
+            let
+                r2_usemap = M.findWithDefault M.empty r2 rbRuleUses
 
-              excl_or_cf r1 r2 = areRulesExclusive erdb r1 r2 ||
-                                 cf_rules_test r1 r2
+                checkOneInstance ::
+                    (AId, [(AId, AExpr)]) ->
+                    -- Left indicates (r1,r2), Right indicates (r2,r1)
+                    [Either ((MethodId, MethodId), [ARuleId])
+                            ((MethodId, MethodId), [ARuleId])]
+                checkOneInstance (inst, methods1) =
+                    let
+                        lookupRule m1 m2 =
+                          case (M.lookup (m1,m2) ruleBetweenMap) of
+                            Just rs -> [Left ((m1,m2),rs)]
+                            Nothing ->
+                              case (M.lookup (m2,m1) ruleBetweenMap) of
+                                Just rs -> [Right ((m1,m2),rs)]
+                                Nothing -> []
+                        pairs =
+                          [ (m1, m2)
+                              | Just methods2 <- [M.lookup inst r2_usemap],
+                                (methId1, _) <- methods1,
+                                (methId2, _) <- methods2,
+                                methId1 /= methId2,
+                                let m1 = MethodId inst methId1,
+                                let m2 = MethodId inst methId2
+                          ]
+                    in  [ p | (m1,m2) <- pairs, p <- lookupRule m1 m2 ]
 
-              checkSecondRule ::
-                  ARuleId ->
-                  [Either EMsg (ARuleId, ARuleId, [(MethodId, MethodId)])]
-              checkSecondRule r2 | ( (r1 == r2) ||
-                                     not ((excl_or_cf r1 r2) ||
-                                          (S.member (r1, r2) setToTest))
-                                   )
-                                 = []
-              checkSecondRule r2 =
-                let
-                    r2_usemap =
-                        case (M.lookup r2 ruleMethodUseMap) of
-                            Just (_, res) -> res
-                            Nothing -> internalError
-                                         ("verifyStaticScheduleTwoRules: " ++
-                                          "r2_usemap: " ++ getIdString r2)
+                bad_pairs_one_rule =
+                    concatMap checkOneInstance (M.toList r1_usemap)
+                (left_pairs, right_pairs) = separate bad_pairs_one_rule
 
-                    checkOneInstance ::
-                        (AId, [(AId, AExpr)]) ->
-                        -- Left indicates (r1,r2), Right indicates (r2,r1)
-                        [Either ((MethodId, MethodId), [ARuleId])
-                                ((MethodId, MethodId), [ARuleId])]
-                    checkOneInstance (inst, methods1) =
-                        let
-                            lookupRule m1 m2 =
-                              case (M.lookup (m1,m2) ruleBetweenMap) of
-                                Just rs -> [Left ((m1,m2),rs)]
-                                Nothing ->
-                                  case (M.lookup (m2,m1) ruleBetweenMap) of
-                                    Just rs -> [Right ((m1,m2),rs)]
-                                    Nothing -> []
-                            pairs =
-                              [ (m1, m2)
-                                  | let m_methods2 = M.lookup inst r2_usemap,
-                                    (Just methods2) <- [m_methods2],
-                                    (methId1, _) <- methods1,
-                                    (methId2, _) <- methods2,
-                                    methId1 /= methId2,
-                                    let m1 = MethodId inst methId1,
-                                    let m2 = MethodId inst methId2
-                              ]
-                            bad_pairs_one_instance =
-                              [ p | (m1,m2) <- pairs,
-                                    p <- lookupRule m1 m2 ]
-                        in
-                            bad_pairs_one_instance
-                    bad_pairs_one_rule =
-                        concatMap checkOneInstance (M.toList r1_usemap)
-                    (left_pairs, right_pairs) = separate bad_pairs_one_rule
+                pfpMethUse ((m1,m2),rs) = (pfpString m1, pfpString m2,
+                                           map pfpString rs)
 
-                    pfpMethUse ((m1,m2),rs) = (pfpString m1, pfpString m2,
-                                               map pfpString rs)
+                -- check for an error in the given direction
+                check_err ra rb uses =
+                  case (M.lookup (mkCSNExec sched_id_order ra) reachmap) of
+                    Nothing -> [Right (rb, ra, map fst uses)]
+                    Just reachables ->
+                      case (lookup (mkCSNExec sched_id_order rb) reachables) of
+                        Nothing -> [Right (rb, ra, map fst uses)]
+                        Just raw_path ->
+                          let path = reverse raw_path
+                              (expl_doc, path_strs) =
+                                  mkPathExplanation seq_map path
+                          in  [Left (getPosition ra,
+                                     EDynamicExecOrderTwoRules
+                                      (pfpString ra) (pfpString rb)
+                                      (map pfpMethUse uses)
+                                      path_strs expl_doc)]
 
-                    -- check for an error in the given direction
-                    check_err r1 r2 uses =
-                      case (M.lookup (mkCSNExec sched_id_order r1) reachmap) of
-                        Nothing -> [Right (r2, r1, map fst uses)]
-                        Just reachables ->
-                          case (lookup (mkCSNExec sched_id_order r2) reachables) of
-                            Nothing -> [Right (r2, r1, map fst uses)]
-                            Just raw_path ->
-                              let -- the path is in reverse
-                                  path = reverse raw_path
-                                  (expl_doc, path_strs) =
-                                      mkPathExplanation seq_map path
-                              in
-                                  [Left (getPosition r1,
-                                         EDynamicExecOrderTwoRules
-                                          (pfpString r1) (pfpString r2)
-                                          (map pfpMethUse uses)
-                                          path_strs expl_doc)]
+                check_left_err  = check_err r2 r1 left_pairs
+                check_right_err = check_err r1 r2 right_pairs
+            in
+                if (not (null left_pairs))
+                then if (not (null right_pairs))
+                     then [Left (getPosition r1,
+                                 EDynamicExecOrderTwoRulesBothDir
+                                  (pfpString r1) (pfpString r2)
+                                  (map pfpMethUse left_pairs)
+                                  (map pfpMethUse right_pairs))]
+                     else check_left_err
+                else if (not (null right_pairs))
+                     then check_right_err
+                     else []
 
-                    -- left error
-                    -- method use requires (r1 before r2) so check in graph
-                    -- for (r2 before r1)
-                    check_left_err = check_err r2 r1 left_pairs
+        allChecked =
+            [ res
+            | (r1, r1_usemap) <- M.toList rbRuleUses
+            , let idx1 = ruleToIdx M.! r1
+            , let candR2s = S.toList $ S.fromList
+                    [ r2
+                    | inst <- M.keys r1_usemap
+                    , r2 <- M.findWithDefault [] inst instToRules
+                    , (ruleToIdx M.! r2) > idx1
+                    ]
+            , r2 <- candR2s
+            , res <- checkPair r1 r1_usemap r2
+            ]
 
-                    -- right error
-                    -- method use requires (r2 before r1) so check in graph
-                    -- for (r1 before r2)
-                    check_right_err = check_err r1 r2 right_pairs
-                in
-                    if (not (null left_pairs))
-                    then if (not (null right_pairs))
-                         then -- bidirectional error
-                              [Left (getPosition r1,
-                                     EDynamicExecOrderTwoRulesBothDir
-                                      (pfpString r1) (pfpString r2)
-                                      (map pfpMethUse left_pairs)
-                                      (map pfpMethUse right_pairs))]
-                         else check_left_err
-                    else if (not (null right_pairs))
-                         then check_right_err
-                         else []
-          in
-              concatMap checkSecondRule r2s ++ checkOneRule rest
-        checkOneRule [] = []
-
-        (pair_errs, raw_edges) =
-            separate $ checkOneRule (M.toList ruleMethodUseMap)
+        (pair_errs, raw_edges) = separate allChecked
 
         edges = [ (mkCSNExec sched_id_order r1, mkCSNExec sched_id_order r2, CSE_Conflict [CArbitraryChoice])
                       | (r1, r2, _) <- raw_edges ]
