@@ -149,7 +149,7 @@ import SystemCWrapper(checkSystemCIfc, wrapSystemC)
 import SimFileUtils(analyzeBluesimDependencies)
 import Verilog(VProgram(..), vGetMainModName, getVeriInsts)
 import Depend
-import ParUtil(getParWorkers)
+import ParUtil(getParProcessWorkers, enableParCapabilities)
 import Version(bscVersionStr, copyright, buildnum)
 import Classic(SyntaxMode(..), setSyntax)
 import ILift(iLift)
@@ -303,7 +303,7 @@ compile_with_deps errh flags name = do
 
     -- compile them (in parallel across independent DAG packages via isolated worker processes
     -- when multiple packages need recompiling and >1 worker is enabled; otherwise in-process)
-    workers <- getParWorkers
+    workers <- getParProcessWorkers
     let (topNodes, depNodes) = partition (\(_, fn, _, _, _) -> fn == name) dagNodes
     ok <- if workers <= 1 || null depNodes
           then do
@@ -1371,7 +1371,8 @@ genModuleC errh flags dumpnames time0 toplevel abis =
        reused <- analyzeBluesimDependencies flags sim_system prefix
        time <- dump errh flags time DFsimDepend dumpnames reused
 
-       -- optimize the SimPackages and SimSchedules
+       -- optimize the SimPackages and SimSchedules (enable multi-cap RTS for parallel -e passes)
+       enableParCapabilities
        start flags DFsimPackageOpt
        sim_system_opt <- simPackageOpt errh flags sim_system
        time <- dump errh flags time DFsimPackageOpt dumpnames sim_system_opt

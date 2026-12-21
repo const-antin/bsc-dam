@@ -1,23 +1,26 @@
 {-# LANGUAGE BangPatterns #-}
 module ParUtil
     ( getParWorkers
+    , getParProcessWorkers
+    , enableParCapabilities
     , parMapIO
     , parMapIONF
     , parConcatMapIO
     , parMapNF
     ) where
 
-import Control.Concurrent (forkIO, getNumCapabilities)
+import Control.Concurrent (forkIO, getNumCapabilities, setNumCapabilities)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import qualified Control.Exception as CE
-import Control.Monad (replicateM_)
+import Control.Monad (replicateM_, when)
 import Data.IORef (newIORef, atomicModifyIORef')
 import Eval (NFData, rnf)
+import GHC.Conc (getNumProcessors)
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafePerformIO)
 import Text.Read (readMaybe)
 
--- | Determine the number of worker threads to use for parallel passes.
+-- | Determine the number of in-process worker threads to use for parallel passes.
 -- Respects GHC RTS capabilities (+RTS -N...) and optional BSC_JOBS env var.
 getParWorkers :: IO Int
 getParWorkers = do
@@ -28,7 +31,36 @@ getParWorkers = do
         mJobs <- lookupEnv "BSC_JOBS"
         case mJobs >>= readMaybe of
           Just n | n >= 1 -> return n
-          _               -> return (min caps 32)
+          _               -> return (min caps 16)
+
+-- | Determine the number of parallel worker processes for bsc -u.
+-- Uses OS processor count (independent of parent RTS -N1) capped at 32,
+-- unless overridden by BSC_JOBS.
+getParProcessWorkers :: IO Int
+getParProcessWorkers = do
+    mJobs <- lookupEnv "BSC_JOBS"
+    case mJobs >>= readMaybe of
+      Just n | n >= 1 -> return n
+      _               -> do
+        procs <- getNumProcessors
+        return (min (max 1 procs) 32)
+
+-- | Dynamically scale GHC RTS capabilities up to min(procs, 16) when entering
+-- multi-threaded in-process passes (bsc -e), so single-threaded compilation
+-- passes (MHS/NODEWORKER) run at -N1 with zero multi-capability GC barrier overhead.
+enableParCapabilities :: IO ()
+enableParCapabilities = do
+    mJobs <- lookupEnv "BSC_JOBS"
+    case mJobs >>= readMaybe of
+      Just 1 -> return ()
+      Just n | n > 1 -> do
+        procs <- getNumProcessors
+        setNumCapabilities (min n (max 1 procs))
+      _ -> do
+        caps <- getNumCapabilities
+        when (caps == 1) $ do
+          procs <- getNumProcessors
+          when (procs > 1) $ setNumCapabilities (min procs 16)
 
 -- | Execute an IO action over a list in parallel using a bounded worker pool,
 -- preserving the exact input order and propagating the first exception cleanly.
