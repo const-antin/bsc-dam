@@ -26,6 +26,8 @@ import System.IO.Unsafe
 import Debug.Trace(traceM)
 import qualified Data.Map as M
 import qualified Data.Set as S
+import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import qualified ParUtil
 
 import qualified GraphMap as G
@@ -741,18 +743,12 @@ aSchedule_step1 errh flags prefix pps amod = do
 
   -- ====================
   -- PC conflict graph
+  -- Since ncSetCF ⊆ ncSetPC, every non-disjoint PC method conflict is a subset
+  -- of cfConflictMap0's CUse pairs (and any disjoint pairs are already in
+  -- setToTestForStaticSchedule_cf). Filtering cfConflictMap0 directly avoids
+  -- re-running conflicts and checkDisjointExprWithCtx / Yices.
 
-  let
-      -- Produce the PC conflict test in a similar way. The conflict
-      -- test passes everything that is passed by cfConflictMap, and
-      -- also passes the combinations that are in ncSetPC
-
-      -- convert the cf map into a test
-      cf_map_test r1 r2 = isNothing $ G.lookup (r1, r2) cfConflictMap0
-
-  (pcConflictMap0, setToTestForStaticSchedule_pc, disjointState4) <-
-      mkConflictMap flags disjointState3
-                    ruleMethodUseMap ncSetPC cf_map_test (Just cfConflictMap0)
+  let pcConflictMap0 = filterConflictMap ncSetPC cfConflictMap0
 
   -- for better memory performance, force the computation
   deepseq (G.toList pcConflictMap0) $
@@ -760,23 +756,9 @@ aSchedule_step1 errh flags prefix pps amod = do
 
   -- ====================
   -- SC conflict graph
+  -- Similarly, ncSetPC ⊆ ncSetSC, so scConflictMap0 is a direct filter of pcConflictMap0.
 
-  let
-      -- Produce an SC conflict test based on the ncSetSC,
-      -- the CF conflict graph, and rule method use map.
-      -- A conflict test is a function from two rule ids to a list
-      -- of method pairs between the rules which have the conflict.
-
-      -- (r1,r2) in scConflictMap  <==>  r1 affects something that r2 reads
-
-      -- convert the pc map into a test (XXX why pc?! why not cf?)
-      pc_map_test r1 r2 = isNothing $ G.lookup (r1, r2) pcConflictMap0
-
-      -- Using the conflict test, build an initial conflict graph
-      -- for methods and rules (just the method conflict edges)
-  (scConflictMap0, setToTestForStaticSchedule_sc, disjointState5) <-
-      mkConflictMap flags disjointState4
-                    ruleMethodUseMap ncSetSC pc_map_test (Just pcConflictMap0)
+  let scConflictMap0 = filterConflictMap ncSetSC pcConflictMap0
 
   -- for better memory performance, force the computation
   deepseq (G.toList scConflictMap0) $
@@ -884,23 +866,18 @@ aSchedule_step1 errh flags prefix pps amod = do
                       && (not $ rule_disjoint r r')
 
       -- check that no method is used by rules in multiple domains
-  let method_domain_maps =
-        [ M.singleton mid (nub doms, map fst users)
-        | (mid, users) <- M.toList methodUseMap
-        , (use,(rs1,rs2,_)) <- users
-        -- exempt value methods with no arguments, because such methods
-        -- can be used in multiple domains (if clocked by no_clock)
-        , not (no_arg_valmethod use)
-        , let doms = rule_domains (rs1 ++ rs2)
-        ]
-      no_arg_valmethod (UUExpr (AMethCall {ae_args = []}) _) = True
+  let no_arg_valmethod (UUExpr (AMethCall {ae_args = []}) _) = True
       no_arg_valmethod _ = False
-      add_doms (d1,u1) (d2,u2) = (nub (d1 ++ d2), nub (u1 ++ u2))
-      method_domains = M.unionsWith add_doms method_domain_maps
-      cross_domain_methods = [ (mid, (doms,us))
-                             | (mid, (doms,us)) <- M.toList method_domains
-                             , length doms > 1
-                             ]
+      cross_domain_methods =
+        [ (mid, (S.toList doms, nub (map fst users)))
+        | (mid, users) <- M.toList methodUseMap
+        , let doms = S.fromList [ d
+                                | (use, (rs1, rs2, _)) <- users
+                                , not (no_arg_valmethod use)
+                                , d <- rule_domains (rs1 ++ rs2)
+                                ]
+        , S.size doms > 1
+        ]
       errCrossDomain (mid, (doms,us)) =
         (getMIdPosition mid,
          ECrossDomainMethodUse (ppString mid)
@@ -1096,10 +1073,7 @@ aSchedule_step1 errh flags prefix pps amod = do
 
   -- ====================
 
-  let setToTestForStaticSchedule =
-        setToTestForStaticSchedule_cf `S.union`
-        setToTestForStaticSchedule_pc `S.union`
-        setToTestForStaticSchedule_sc
+  let setToTestForStaticSchedule = setToTestForStaticSchedule_cf
 
   -- ====================
 
@@ -2096,30 +2070,17 @@ reduceUrgencyWarnings cs =
         convertToC (r, blockers) n = (n, map rToNum blockers)
         cs' = zipWith convertToC cs [0..]
 
-        -- consider cs' to be a table of rows indicating where there are
-        -- direct edges.  now, accumulate the rows, to make a table of which
-        -- nodes are reachable from others, and in how many hops
-        -- (False indicates one hop, True indicates multiple hops)
-        edge_table :: M.Map Int [(Int, Bool)]
-        edge_table =
-            let findPrevRow n = case (M.lookup n edge_table) of
-                                  Just ns -> ns
-                                  Nothing -> internalError("findPrevRow: " ++
-                                                           ppReadable n)
-                f (n, ns) =
-                    let one_hops = zip ns (repeat False)
-                        mkMultHop n1 = let n2s = findPrevRow n1
-                                       in  map (\(i,_) -> (i, True)) n2s
-                        mult_hops = concatMap mkMultHop ns
-                        ns' = M.toList $
-                                  M.fromListWith (||) (one_hops ++ mult_hops)
-                    in  (n, ns')
-            in  M.fromList $ map f cs'
-
-        -- only keep the edges which indicate that the only path is one hop
-        final_cs = let f (n, ns) = let ns' = filter (not . snd) ns
-                                   in  (n, map fst ns')
-                   in  map f (M.toList edge_table)
+        -- Accumulate transitive reachability using dense IntSets (O(V * E / 64))
+        -- and keep only edges that are strictly one-hop (not reachable via >= 2 hops).
+        (_, final_cs_rev) =
+            foldl' (\(reachMap, acc) (n, ns) ->
+                      let mult_reach = IS.unions [ IM.findWithDefault IS.empty n1 reachMap | n1 <- ns ]
+                          direct_set = IS.fromList ns
+                          all_reach  = IS.union direct_set mult_reach
+                          one_hop    = IS.toAscList (IS.difference direct_set mult_reach)
+                      in  (IM.insert n all_reach reachMap, (n, one_hop) : acc))
+                   (IM.empty, []) cs'
+        final_cs = reverse final_cs_rev
         -- convert back to rule names
         convertFromC (n, ns) = (numToR n, map numToR ns)
     in
@@ -2284,8 +2245,8 @@ mkCombinedGraph ruleNames urgencyMap scGraphFinal scConflictMap sched_id_order u
 
 mkCSMap :: [CSNode] -> [(CSNode, CSNode, CSEdge)] -> CSMap
 mkCSMap vs es =
-    let graph1 = foldl G.addVertex G.empty vs
-    in  foldl G.addEdge graph1 es
+    let graph1 = foldl' G.addVertex G.empty vs
+    in  foldl' G.addEdge graph1 es
 
 -- This assumes the edges are not duplicates
 -- (which is OK for adding in arbitrary choice edges)
@@ -3901,6 +3862,21 @@ doQueries errh flags rule_names relationDB =
 --   NoConflictSet    :: Set (MethodId,MethodId)
 --   RuleDisjointTest :: ARuleId -> ARuleId -> Bool
 --   RuleUsesMap      :: M.Map RuleId RuleUses
+
+filterConflictMap :: NoConflictSet -> ConflictMap -> ConflictMap
+filterConflictMap (NoConflictSet ncSet) prevMap =
+    G.fromList
+      [ (r1, [ (r2, cs')
+             | (r2, cList) <- ns
+             , let cs' = [ CUse filtered
+                         | CUse pairs <- cList
+                         , let filtered = filter (\p -> not (p `S.member` ncSet)) pairs
+                         , not (null filtered)
+                         ]
+             , not (null cs')
+             ])
+      | (r1, ns) <- G.toList prevMap
+      ]
 
 mkConflictMap :: Flags -> DisjointTestState ->
                  RuleMethodUseMap -> NoConflictSet -> RuleDisjointTest ->
