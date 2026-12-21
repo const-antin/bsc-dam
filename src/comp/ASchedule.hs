@@ -19,8 +19,6 @@ import Prelude hiding ((<>))
 
 import Data.List
 import Data.Maybe
-import Control.Concurrent(getNumCapabilities, setNumCapabilities)
-import Control.Exception(finally)
 import Control.Monad(when, foldM)
 import Control.Monad.Except(ExceptT, runExceptT, throwError)
 import Control.Monad.State(StateT, runStateT, lift, get, put)
@@ -427,12 +425,10 @@ aSchedule :: ErrorHandle -> Flags ->
              String -> PathUrgencyPairs -> [PProp] -> APackage ->
              IO (Either AScheduleErrInfo (AScheduleInfo, APackage))
 aSchedule errh flags prefix urgency_pairs pps amod = do
-    oldCaps <- getNumCapabilities
     let usePar = length (apkg_rules amod) >= 256
     when usePar ParUtil.enableParCapabilities
     let f = aSchedule' errh flags prefix urgency_pairs pps amod
-    (result, s) <- finally (runStateT (runExceptT f) initSState)
-                           (when usePar $ setNumCapabilities oldCaps)
+    (result, s) <- runStateT (runExceptT f) initSState
     let
         processWarning e@(pos,msg) =
             (pos, getErrMsgTag msg, showWarningList [e])

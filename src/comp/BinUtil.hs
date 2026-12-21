@@ -6,8 +6,6 @@ module BinUtil (
                 replaceImportedSignatures
                ) where
 
-import Control.Concurrent(getNumCapabilities, setNumCapabilities)
-import Control.Exception(finally)
 import Control.Monad(when, foldM)
 import Data.List(foldl')
 import qualified Data.Map as M
@@ -126,7 +124,6 @@ preloadBinFiles errh flags maybePkgName binmap0 initIds = do
   if null wave0
     then return M.empty
     else do
-      oldCaps <- getNumCapabilities
       let loop seen acc [] = return acc
           loop seen acc wave = do
             -- Sequentially locate and read raw ByteStrings (preserves exact -v logs & missing-file errors)
@@ -150,8 +147,7 @@ preloadBinFiles errh flags maybePkgName binmap0 initIds = do
                 (seen', nextWave) = filterWave seen nextIds
             loop seen' acc' nextWave
 
-      finally (loop seen0 M.empty wave0)
-              (setNumCapabilities oldCaps)
+      loop seen0 M.empty wave0
 
 
 -- helper function that reads in a .bo file, and any .bo files that it needs

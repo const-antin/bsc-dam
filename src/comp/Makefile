@@ -198,7 +198,7 @@ BSC_RTSFLAGS = $(RTSFLAGS)
 else
 RTSFLAGS = "-with-rtsopts=-H256m -K10m -i1"
 BSC_THREADED_FLAGS ?= -threaded
-BSC_RTSFLAGS = "-with-rtsopts=-H256m -K10m -i1 -N1 -A32m -qn8"
+BSC_RTSFLAGS = "-with-rtsopts=-H256m -K10m -i1 -maxN16 -N -A32m -qn8"
 endif
 FVIA ?= -fasm
 GHCFLAGS = \
