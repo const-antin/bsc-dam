@@ -5,7 +5,7 @@ import SimCCBlock
 import ASyntax
 import ASyntaxUtil
 import Id( Id, getIdBaseString, setIdBaseString
-         , getIdQualString, setIdQualString
+         , getIdQualString, setIdQualString, getIdString
          , unQualId, isFire )
 import ABinUtil(InstModMap)
 import ErrorUtil(internalError)
@@ -13,7 +13,8 @@ import Util(mapSnd)
 import SimPrimitiveModules(isPrimitiveModule)
 
 import Data.Maybe(maybeToList)
-import Data.List(find, intercalate, sortOn)
+import Data.Either(partitionEithers)
+import Data.List(find, intercalate, sortOn, partition)
 import Data.List.Split(split, condense, oneOf)
 import qualified Data.Map as M
 import qualified Data.Set as S
@@ -94,13 +95,44 @@ getFnRefs is_sched fn = concatMap (helper (sf_name fn, is_sched)) (sf_body fn)
 moveDefsOntoStack :: Flags -> InstModMap -> ([SimCCBlock],[SimCCSched]) ->
                      ([SimCCBlock],[SimCCSched])
 moveDefsOntoStack flags instmodmap (blocks,scheds) =
-  let -- find all defs used in the blocks
-      block_refs = [((sb_id b, aid), dr)
-                   | b <- blocks
-                   , let fns = (get_rule_fns b)++(get_method_fns b)++(sb_resets b)
-                   , (aid,dr) <- concatMap (getFnRefs False) fns
-                   ]
-      block_defs = M.fromListWith combine_refs block_refs
+  let -- Map from (parent SBId, child instance name) -> child SBId
+      -- so qualified references inside modular step_seg_* / step_reset_en
+      -- functions are attributed to the descendant SimCCBlock that owns them.
+      block_id_set = S.fromList (map sb_id blocks)
+      block_state_map = M.fromList
+          [ (sb_id b, M.fromList [ (getIdString inst_id, child_sbid)
+                                 | (child_sbid, inst_id, _) <- sb_state b
+                                 ])
+          | b <- blocks
+          ]
+      splitDots s = case break (== '.') s of
+                      (w, "")     -> if null w then [] else [w]
+                      (w, _:rest) -> w : splitDots rest
+      resolveChildSBId start_sbid q = go start_sbid (splitDots q)
+        where go cur [] = if cur `S.member` block_id_set then Just cur else Nothing
+              go cur (seg:segs) =
+                  case M.lookup cur block_state_map >>= M.lookup seg of
+                    Just next_sbid -> go next_sbid segs
+                    Nothing        -> Nothing
+
+      -- find all defs used in the blocks (both local and cross-block via modular step_seg_*)
+      (local_block_refs, cross_block_refs) =
+          let classify b (aid, dr) =
+                  let q = getIdQualString aid
+                  in if null q
+                     then Left ((sb_id b, aid), dr)
+                     else case resolveChildSBId (sb_id b) q of
+                            Just target_sbid -> Right ((target_sbid, unQualId aid), dr)
+                            Nothing          -> Left ((sb_id b, aid), dr)
+              all_classified =
+                  [ classify b ref
+                  | b <- blocks
+                  , let fns = (get_rule_fns b) ++ (get_method_fns b) ++ (sb_resets b)
+                  , ref <- concatMap (getFnRefs False) fns
+                  ]
+          in partitionEithers all_classified
+      block_defs = M.fromListWith combine_refs (local_block_refs ++ cross_block_refs)
+      cross_block_defs = S.fromList (map fst cross_block_refs)
 
       -- find all defs used in the schedule functions
       modsbmap = M.fromList [ (sb_name b, b) | b <- blocks ]
@@ -170,11 +202,15 @@ moveDefsOntoStack flags instmodmap (blocks,scheds) =
               -- do not move ports if this is the top module of a SystemC model
               isTopSysC = (genSysC flags) && (top_sbid == (Just sbid))
               syscOkToMove = not (isPort && isTopSysC)
+              -- do not move defs/ports accessed across module boundaries by a
+              -- parent's modular step_seg_* / step_reset_en functions
+              notCrossBlock = S.notMember (sbid,aid) cross_block_defs
           in and [ sizeOkToMove
                  , exprOkToMove
                  , cfwfOkToMove
                  , portOkToMove
                  , syscOkToMove
+                 , notCrossBlock
                  ]
 
       -- determine which defs we want to move into each function
@@ -248,8 +284,8 @@ moveDefsOntoStack flags instmodmap (blocks,scheds) =
                                  ]
               body = map (renameIds idmap) ((concat new_defs) ++ (sf_body fn))
           in fn { sf_body = body }
-      blocks' = [ b { sb_publicDefs  = pubs
-                    , sb_privateDefs = privs
+      blocks' = [ b { sb_publicDefs  = pubs'
+                    , sb_privateDefs = privs'
                     , sb_methodPorts = ports
                     , sb_rules       = rls
                     , sb_methods     = meths
@@ -258,6 +294,11 @@ moveDefsOntoStack flags instmodmap (blocks,scheds) =
                 , let sbid  = sb_id b
                 , let pubs  = filter ((isNotDeleted sbid) . snd) (sb_publicDefs b)
                 , let privs = filter ((isNotDeleted sbid) . snd) (sb_privateDefs b)
+                , let (promoted_privs, privs') =
+                        partition (\(_, aid) -> S.member (sbid, aid) cross_block_defs) privs
+                , let pubs' = if null promoted_privs
+                              then pubs
+                              else sortOn (getIdBaseString . snd) (pubs ++ promoted_privs)
                 , let ports = filter ((isNotDeleted sbid) . sndOf3) (sb_methodPorts b)
                 , let rls   = [ (mcd, mapSnd (moveDefs (Just sbid)) fns)
                               | (mcd, fns) <- sb_rules b

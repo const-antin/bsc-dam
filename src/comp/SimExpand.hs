@@ -991,11 +991,9 @@ summarizeModuleCSI modName abi csi =
         cc_rules = S.fromList $ concatMap di_clock_crossing_rules (M.elems dmap)
         smap0 = csi_sched_map csi
         raw_rrmap = csi_rule_rel_map csi
-        isInternalNode u =
-            let r = getSchedNodeId u
-            in not (r `S.member` meth_set) &&
-               not (r `S.member` cc_rules) &&
-               M.member r rule_to_dom
+        local_drdb = csi_drdb csi
+        dbg msg val = if useModularDebug then trace ("[MODULAR] " ++ modName ++ ": " ++ msg) val else val
+
         -- Strip purely arbitrary foreign-function ($display) tie-breaker edges between
         -- internal rules BEFORE computing (after, before) reachability so they cannot
         -- artificially glue unrelated segments into chains or false parent cycles.
@@ -1006,257 +1004,305 @@ summarizeModuleCSI modName abi csi =
                      Just rri | isFFuncRRI rri -> True
                      _ -> False
         isFFuncPair _ _ = False
-        smap = if M.null raw_rrmap
-               then smap0
-               else M.mapWithKey
-                      (\u ps ->
-                         if isInternalNode u
-                         then filter (\p -> not (isInternalNode p && isFFuncPair p u)) ps
-                         else ps)
-                      smap0
-        internal_count = length [ u | u <- M.keys smap, isInternalNode u ]
-        boundary_count = M.size smap - internal_count
-    in if not all_ungated || internal_count < 2 || boundary_count > 256
-       then Nothing
-       else
-         let sorted_nodes = sort $ M.keys smap
-             nodesToInt = M.fromList $ zip (map FSN sorted_nodes) [0..]
-             getInt n = M.findWithDefault (internalError "summarizeModuleCSI.getInt") (FSN n) nodesToInt
-             intToNodes = M.fromList $ zip [0..] sorted_nodes
-             getNode i = M.findWithDefault (internalError "summarizeModuleCSI.getNode") i intToNodes
-             sched_graph_int = M.toList $ M.mapKeys getInt $ M.map (map getInt) smap
-         in case tsort sched_graph_int of
-              Left _ -> Nothing -- fall back to standard flattening if cycles need FFunc breaking
-              Right order_ints ->
-                let topo_order = map getNode order_ints
-                    boundary_nodes = [ u | u <- topo_order, not (isInternalNode u) ]
-                    bToIdx = M.fromList $ zip boundary_nodes [0..]
-                    rev_smap = reverseSchedMap smap
 
-                    -- Forward pass: boundary nodes that must execute BEFORE u
-                    afterMap = foldl' stepAfter M.empty topo_order
-                      where
-                        stepAfter m u =
-                            let ps = M.findWithDefault [] u smap
-                                addP acc p = case M.lookup p bToIdx of
-                                               Just bi -> IS.insert bi acc
-                                               Nothing -> IS.union (M.findWithDefault IS.empty p m) acc
-                                !s = foldl' addP IS.empty ps
-                            in M.insert u s m
+        maxBoundary = 2048 :: Int
+        maxPromoteIters = 6 :: Int
 
-                    -- Backward pass: boundary nodes that must execute AFTER u
-                    beforeMap = foldl' stepBefore M.empty (reverse topo_order)
-                      where
-                        stepBefore m u =
-                            let ss = M.findWithDefault [] u rev_smap
-                                addS acc s = case M.lookup s bToIdx of
-                                               Just bi -> IS.insert bi acc
-                                               Nothing -> IS.union (M.findWithDefault IS.empty s m) acc
-                                !s = foldl' addS IS.empty ss
-                            in M.insert u s m
+        trySummarize :: Int -> S.Set AId -> Maybe (CombSchedInfo, [SimModSegment], [SimModTick])
+        trySummarize !iter promotedRules =
+            let isInternalNode u =
+                    let r = getSchedNodeId u
+                    in not (r `S.member` meth_set) &&
+                       not (r `S.member` cc_rules) &&
+                       not (r `S.member` promotedRules) &&
+                       M.member r rule_to_dom
+                smap = if M.null raw_rrmap
+                       then smap0
+                       else M.mapWithKey
+                              (\u ps ->
+                                 if isInternalNode u
+                                 then filter (\p -> not (isInternalNode p && isFFuncPair p u)) ps
+                                 else ps)
+                              smap0
+                internal_count = length [ u | u <- M.keys smap, isInternalNode u ]
+                boundary_count = M.size smap - internal_count
+            in if internal_count < 2
+               then dbg ("SKIP int<2 (int=" ++ show internal_count ++ ", bnd=" ++ show boundary_count ++ ", prom=" ++ show (S.size promotedRules) ++ ")") Nothing
+               else if boundary_count > maxBoundary
+               then dbg ("SKIP bnd>" ++ show maxBoundary ++ " (int=" ++ show internal_count ++ ", bnd=" ++ show boundary_count ++ ")") Nothing
+               else
+                 let sorted_nodes = sort $ M.keys smap
+                     nodesToInt = M.fromList $ zip (map FSN sorted_nodes) ([0..] :: [Int])
+                     getInt n = M.findWithDefault (internalError "summarizeModuleCSI.getInt") (FSN n) nodesToInt
+                     intToNodes = M.fromList $ zip ([0..] :: [Int]) sorted_nodes
+                     getNode i = M.findWithDefault (internalError "summarizeModuleCSI.getNode") i intToNodes
+                     sched_graph_int = M.toList $ M.mapKeys getInt $ M.map (map getInt) smap
+                 in case tsort sched_graph_int of
+                      Left _ -> dbg ("SKIP tsort-cycle (int=" ++ show internal_count ++ ", bnd=" ++ show boundary_count ++ ")") Nothing
+                      Right order_ints ->
+                        let topo_order = map getNode order_ints
+                            boundary_nodes = [ u | u <- topo_order, not (isInternalNode u) ]
+                            bToIdx = M.fromList $ zip boundary_nodes ([0..] :: [Int])
+                            rev_smap = reverseSchedMap smap
 
-                    -- Group internal nodes by convex signature (domId, after, before),
-                    -- preserving topological order within each segment.
-                    addToSig (sigOrder, sigMap) u =
-                        let domId = M.findWithDefault (internalError "summarizeModuleCSI.dom")
-                                                      (getSchedNodeId u) rule_to_dom
-                            sig = (domId, M.findWithDefault IS.empty u afterMap,
-                                          M.findWithDefault IS.empty u beforeMap)
-                        in case M.lookup sig sigMap of
-                             Nothing -> (sig : sigOrder, M.insert sig [u] sigMap)
-                             Just us -> (sigOrder, M.insert sig (u : us) sigMap)
+                            -- Forward pass: boundary nodes that must execute BEFORE u
+                            afterMap = foldl' stepAfter M.empty topo_order
+                              where
+                                stepAfter m u =
+                                    let ps = M.findWithDefault [] u smap
+                                        addP acc p = case M.lookup p bToIdx of
+                                                       Just bi -> IS.insert bi acc
+                                                       Nothing -> IS.union (M.findWithDefault IS.empty p m) acc
+                                        !s = foldl' addP IS.empty ps
+                                    in M.insert u s m
 
-                    (revSigOrder, sigMapRev) =
-                        foldl' addToSig ([], M.empty) [ u | u <- topo_order, isInternalNode u ]
-                    sigOrder = reverse revSigOrder
-                    indexedSegs =
-                        [ (idx, domId, reverse (M.findWithDefault [] sig sigMapRev))
-                        | (idx, sig@(domId, _, _)) <- zip [0..] sigOrder
-                        ]
-                    segSigsByIdx = M.fromList
-                        [ (idx, (aft, bef))
-                        | (idx, (_, aft, bef)) <- zip [0..] sigOrder
-                        ]
-                in if length indexedSegs * 2 > internal_count
-                   then Nothing -- require at least 2x compression
-                   else
-                     let nodeToSeg = M.fromList
-                             [ (u, Exec (mkModSegId idx))
-                             | (idx, _, us) <- indexedSegs
-                             , u <- us
-                             ]
-                         mapPrior p = M.findWithDefault p p nodeToSeg
+                            -- Backward pass: boundary nodes that must execute AFTER u
+                            beforeMap = foldl' stepBefore M.empty (reverse topo_order)
+                              where
+                                stepBefore m u =
+                                    let ss = M.findWithDefault [] u rev_smap
+                                        addS acc s = case M.lookup s bToIdx of
+                                                       Just bi -> IS.insert bi acc
+                                                       Nothing -> IS.union (M.findWithDefault IS.empty s m) acc
+                                        !s = foldl' addS IS.empty ss
+                                    in M.insert u s m
 
-                         -- Summary schedule graph: boundary nodes + Exec (__BSC_MOD_SEG_k)
-                         boundary_edges =
-                             [ (b, stableOrdNub [ mapPrior p | p <- M.findWithDefault [] b smap ])
-                             | b <- boundary_nodes
-                             ]
-                         seg_edges =
-                             [ let sNode = Exec (mkModSegId idx)
-                                   ps = stableOrdNub
-                                          [ p'
-                                          | u <- us
-                                          , p <- M.findWithDefault [] u smap
-                                          , let p' = mapPrior p
-                                          , p' /= sNode
+                            -- Group internal nodes by convex signature (domId, after, before),
+                            -- preserving topological order within each segment.
+                            addToSig (sigOrder, sigMap) u =
+                                let domId = M.findWithDefault (internalError "summarizeModuleCSI.dom")
+                                                              (getSchedNodeId u) rule_to_dom
+                                    sig = (domId, M.findWithDefault IS.empty u afterMap,
+                                                  M.findWithDefault IS.empty u beforeMap)
+                                in case M.lookup sig sigMap of
+                                     Nothing -> (sig : sigOrder, M.insert sig [u] sigMap)
+                                     Just us -> (sigOrder, M.insert sig (u : us) sigMap)
+
+                            (revSigOrder, sigMapRev) =
+                                foldl' addToSig ([], M.empty) [ u | u <- topo_order, isInternalNode u ]
+                            sigOrder = reverse revSigOrder
+                            indexedSegs =
+                                [ (idx, domId, reverse (M.findWithDefault [] sig sigMapRev))
+                                | (idx, sig@(domId, _, _)) <- zip ([0..] :: [Int]) sigOrder
+                                ]
+                            segSigsByIdx = M.fromList
+                                [ (idx, (aft, bef))
+                                | (idx, (_, aft, bef)) <- zip ([0..] :: [Int]) sigOrder
+                                ]
+                        in if length indexedSegs >= internal_count
+                           then dbg ("SKIP no-compression (int=" ++ show internal_count ++ ", bnd=" ++ show boundary_count ++ ", segs=" ++ show (length indexedSegs) ++ ")") Nothing
+                           else
+                             let nodeToSeg = M.fromList
+                                     [ (u, Exec (mkModSegId idx))
+                                     | (idx, _, us) <- indexedSegs
+                                     , u <- us
+                                     ]
+                                 mapPrior p = M.findWithDefault p p nodeToSeg
+
+                                 -- Summary schedule graph: boundary nodes + Exec (__BSC_MOD_SEG_k)
+                                 boundary_edges =
+                                     [ (b, stableOrdNub [ mapPrior p | p <- M.findWithDefault [] b smap ])
+                                     | b <- boundary_nodes
+                                     ]
+                                 seg_edges =
+                                     [ let sNode = Exec (mkModSegId idx)
+                                           ps = stableOrdNub
+                                                  [ p'
+                                                  | u <- us
+                                                  , p <- M.findWithDefault [] u smap
+                                                  , let p' = mapPrior p
+                                                  , p' /= sNode
+                                                  ]
+                                       in (sNode, ps)
+                                     | (idx, _, us) <- indexedSegs
+                                     ]
+                                 sum_smap = M.fromList (boundary_edges ++ seg_edges)
+
+                                 -- Order segments according to sum_smap so ME inhibitors reflect
+                                 -- the exact runtime execution order of segments!
+                                 segNodesByIdx = M.fromList [ (idx, us) | (idx, _, us) <- indexedSegs ]
+                                 sum_sorted = sort $ M.keys sum_smap
+                                 sumN2I = M.fromList $ zip (map FSN sum_sorted) ([0..] :: [Int])
+                                 sumI2N = M.fromList $ zip ([0..] :: [Int]) sum_sorted
+                                 sum_graph_int = M.toList $ M.mapKeys (\n -> M.findWithDefault 0 (FSN n) sumN2I)
+                                                          $ M.map (map (\n -> M.findWithDefault 0 (FSN n) sumN2I)) sum_smap
+                                 sum_topo = case tsort sum_graph_int of
+                                              Right is -> map (\i -> M.findWithDefault (internalError "sum_topo") i sumI2N) is
+                                              Left _   -> sum_sorted
+                                 expandSumNode u@(Exec aid) =
+                                     case parseModSegId aid of
+                                       Just idx -> M.findWithDefault [] idx segNodesByIdx
+                                       Nothing  -> [u]
+                                 expandSumNode u = [u]
+                                 seg_exec_order = concatMap expandSumNode sum_topo
+
+                                 -- Local ME inhibitors across M's actual segment execution order
+                                 (_, revInhibs) = foldl' stepME (S.empty, []) seg_exec_order
+                                   where
+                                     stepME (seen, res) (Exec r) =
+                                         if r `S.member` vmeth_set
+                                         then (seen, res)
+                                         else (S.insert r seen, res)
+                                     stepME (seen, res) (Sched r) =
+                                         case M.lookup r local_drdb of
+                                           Nothing -> (seen, res)
+                                           Just dset ->
+                                             let inh = S.intersection dset seen
+                                             in if S.null inh
+                                                then (seen, res)
+                                                else (seen, (r, S.toList inh) : res)
+                                 all_me_inhibs = M.fromList (reverse revInhibs)
+
+                                 -- Ensure any cross-segment ME inhibitor (r1 in Seg_a inhibits r2 in Seg_b)
+                                 -- adds the ordering edge Seg_a -> Seg_b into sum_smap ONLY when it cannot
+                                 -- create any new boundary-to-boundary path (after(a) <= after(b) &&
+                                 -- before(b) <= before(a)). If any cross-segment ME pair violates this,
+                                 -- promote only those offending internal rules to boundary nodes and retry!
+                                 ruleToSegIdx = M.fromList
+                                     [ (getSchedNodeId u, idx)
+                                     | (idx, _, us) <- indexedSegs
+                                     , u <- us
+                                     ]
+                                 isSafeMEEdge a_idx b_idx =
+                                     case (M.lookup a_idx segSigsByIdx, M.lookup b_idx segSigsByIdx) of
+                                       (Just (aftA, befA), Just (aftB, befB)) ->
+                                           IS.isSubsetOf aftA aftB && IS.isSubsetOf befB befA
+                                       _ -> False
+                                 crossSegMEItems =
+                                     [ (r1, r2, a_idx, b_idx)
+                                     | (r2, r1s) <- M.toList all_me_inhibs
+                                     , Just b_idx <- [M.lookup r2 ruleToSegIdx]
+                                     , r1 <- r1s
+                                     , Just a_idx <- [M.lookup r1 ruleToSegIdx]
+                                     , a_idx /= b_idx
+                                     ]
+                                 badCrossSegME =
+                                     [ (r1, r2)
+                                     | (r1, r2, a_idx, b_idx) <- crossSegMEItems
+                                     , not (isSafeMEEdge a_idx b_idx)
+                                     ]
+                                 badPromotedME =
+                                     if S.null promotedRules
+                                     then []
+                                     else
+                                       [ r_int
+                                       | (r2, r1s) <- M.toList all_me_inhibs
+                                       , r1 <- r1s
+                                       , r_int <-
+                                           case (M.lookup r1 ruleToSegIdx, M.lookup r2 ruleToSegIdx) of
+                                             (Nothing, Just b_idx) | r1 `S.member` promotedRules ->
+                                               case (M.lookup (Exec r1) bToIdx, M.lookup b_idx segSigsByIdx) of
+                                                 (Just bi, Just (aftB, _)) | bi `IS.member` aftB -> []
+                                                 _ -> [r2]
+                                             (Just _, Nothing) | r2 `S.member` promotedRules -> [r1]
+                                             _ -> []
+                                       ]
+                                 toPromote = S.fromList $
+                                     concatMap (\(r1, r2) -> [r1, r2]) badCrossSegME ++ badPromotedME
+                                 newPromoted = S.union promotedRules toPromote
+                             in if not (S.null toPromote)
+                                then if iter < maxPromoteIters && S.size newPromoted > S.size promotedRules
+                                     then trySummarize (iter + 1) newPromoted
+                                     else dbg ("SKIP unsafe-ME (int=" ++ show internal_count ++ ", bnd=" ++ show boundary_count ++ ", segs=" ++ show (length indexedSegs) ++ ", badME=" ++ show (length badCrossSegME) ++ "/" ++ show (length crossSegMEItems) ++ ", prom=" ++ show (S.size promotedRules) ++ ")") Nothing
+                                else
+                                  let crossSegMEPairs = [ (a_idx, b_idx) | (_, _, a_idx, b_idx) <- crossSegMEItems ]
+                                      me_priors_by_seg =
+                                          foldl' (\m (a_idx, b_idx) ->
+                                                    M.insertWith (++) (Exec (mkModSegId b_idx)) [Exec (mkModSegId a_idx)] m)
+                                                 M.empty crossSegMEPairs
+                                      sum_smap_final = M.unionWith (\a b -> stableOrdNub (a ++ b)) me_priors_by_seg sum_smap
+
+                                      segs =
+                                          [ let seg_rids = S.fromList [ r | Sched r <- us ]
+                                                seg_inhibs = M.filterWithKey (\k _ -> k `S.member` seg_rids) all_me_inhibs
+                                            in SimModSegment {
+                                                   sms_mod_name    = modName,
+                                                   sms_seg_idx     = idx,
+                                                   sms_seg_id      = mkModSegId idx,
+                                                   sms_domain_id   = domId,
+                                                   sms_nodes       = us,
+                                                   sms_me_inhibits = seg_inhibs,
+                                                   sms_meth_set    = meth_set
+                                               }
+                                          | (idx, domId, us) <- indexedSegs
                                           ]
-                               in (sNode, ps)
-                             | (idx, _, us) <- indexedSegs
-                             ]
-                         sum_smap = M.fromList (boundary_edges ++ seg_edges)
 
-                         -- Order segments according to sum_smap so ME inhibitors reflect
-                         -- the exact runtime execution order of segments!
-                         segNodesByIdx = M.fromList [ (idx, us) | (idx, _, us) <- indexedSegs ]
-                         sum_sorted = sort $ M.keys sum_smap
-                         sumN2I = M.fromList $ zip (map FSN sum_sorted) ([0..] :: [Int])
-                         sumI2N = M.fromList $ zip ([0..] :: [Int]) sum_sorted
-                         sum_graph_int = M.toList $ M.mapKeys (\n -> M.findWithDefault 0 (FSN n) sumN2I)
-                                                  $ M.map (map (\n -> M.findWithDefault 0 (FSN n) sumN2I)) sum_smap
-                         sum_topo = case tsort sum_graph_int of
-                                      Right is -> map (\i -> M.findWithDefault (internalError "sum_topo") i sumI2N) is
-                                      Left _   -> sum_sorted
-                         expandSumNode u@(Exec aid) =
-                             case parseModSegId aid of
-                               Just idx -> M.findWithDefault [] idx segNodesByIdx
-                               Nothing  -> [u]
-                         expandSumNode u = [u]
-                         seg_exec_order = concatMap expandSumNode sum_topo
+                                      isBoundaryRuleId r =
+                                          (r `S.member` meth_set) ||
+                                          (r `S.member` cc_rules) ||
+                                          (r `S.member` promotedRules)
 
-                         -- Local ME inhibitors across M's actual segment execution order
-                         local_drdb = csi_drdb csi
-                         (_, revInhibs) = foldl' stepME (S.empty, []) seg_exec_order
-                           where
-                             stepME (seen, res) (Exec r) =
-                                 if r `S.member` vmeth_set
-                                 then (seen, res)
-                                 else (S.insert r seen, res)
-                             stepME (seen, res) (Sched r) =
-                                 case M.lookup r local_drdb of
-                                   Nothing -> (seen, res)
-                                   Just dset ->
-                                     let inh = S.intersection dset seen
-                                     in if S.null inh
-                                        then (seen, res)
-                                        else (seen, (r, S.toList inh) : res)
-                         all_me_inhibs = M.fromList (reverse revInhibs)
+                                      -- Only boundary-to-boundary conflicts remain visible to parent
+                                      sum_conflicts =
+                                          M.fromList
+                                            [ (r, filter isBoundaryRuleId bs)
+                                            | (r, bs) <- M.toList (csi_conflicts csi)
+                                            , isBoundaryRuleId r
+                                            ]
 
-                         -- Ensure any cross-segment ME inhibitor (r1 in Seg_a inhibits r2 in Seg_b)
-                         -- adds the ordering edge Seg_a -> Seg_b into sum_smap ONLY when it cannot
-                         -- create any new boundary-to-boundary path (after(a) <= after(b) &&
-                         -- before(b) <= before(a)). If any cross-segment ME pair violates this,
-                         -- fall back to standard flattening for this module (100% cycle-free & sound).
-                         ruleToSegIdx = M.fromList
-                             [ (getSchedNodeId u, idx)
-                             | (idx, _, us) <- indexedSegs
-                             , u <- us
-                             ]
-                         isSafeMEEdge a_idx b_idx =
-                             case (M.lookup a_idx segSigsByIdx, M.lookup b_idx segSigsByIdx) of
-                               (Just (aftA, befA), Just (aftB, befB)) ->
-                                   IS.isSubsetOf aftA aftB && IS.isSubsetOf befB befA
-                               _ -> False
-                         crossSegMEPairs =
-                             [ (a_idx, b_idx)
-                             | (r2, r1s) <- M.toList all_me_inhibs
-                             , Just b_idx <- [M.lookup r2 ruleToSegIdx]
-                             , r1 <- r1s
-                             , Just a_idx <- [M.lookup r1 ruleToSegIdx]
-                             , a_idx /= b_idx
-                             ]
-                         allMEEdgesSafe = all (uncurry isSafeMEEdge) crossSegMEPairs
-                         me_priors_by_seg =
-                             foldl' (\m (a_idx, b_idx) ->
-                                       M.insertWith (++) (Exec (mkModSegId b_idx)) [Exec (mkModSegId a_idx)] m)
-                                    M.empty crossSegMEPairs
-                         sum_smap_final = M.unionWith (\a b -> stableOrdNub (a ++ b)) me_priors_by_seg sum_smap
+                                      -- Only boundary-to-boundary disjointness remains visible to parent
+                                      sum_drdb =
+                                          M.fromList
+                                            [ (r, S.filter isBoundaryRuleId ds)
+                                            | (r, ds) <- M.toList local_drdb
+                                            , isBoundaryRuleId r
+                                            ]
 
-                         segs =
-                             [ let seg_rids = S.fromList [ r | Sched r <- us ]
-                                   seg_inhibs = M.filterWithKey (\k _ -> k `S.member` seg_rids) all_me_inhibs
-                               in SimModSegment {
-                                      sms_mod_name    = modName,
-                                      sms_seg_idx     = idx,
-                                      sms_seg_id      = mkModSegId idx,
-                                      sms_domain_id   = domId,
-                                      sms_nodes       = us,
-                                      sms_me_inhibits = seg_inhibs,
-                                      sms_meth_set    = meth_set
-                                  }
-                             | (idx, domId, us) <- indexedSegs
-                             ]
+                                      -- Only boundary-to-boundary rule relations remain (internal FFunc edges were
+                                      -- already stripped from smap before segmentation).
+                                      sum_rrmap =
+                                          M.filterWithKey (\(r1, r2) _ -> isBoundaryRuleId r1 && isBoundaryRuleId r2)
+                                                          raw_rrmap
 
-                         isBoundaryRuleId r = (r `S.member` meth_set) || (r `S.member` cc_rules)
+                                      -- Update each clock domain's di_rules, di_prims, and di_prim_resets
+                                      segsByDom = foldl' (\m (idx, domId, _) ->
+                                                            M.insertWith (++) domId [mkModSegId idx] m)
+                                                         M.empty (reverse indexedSegs)
+                                      indexedDoms = zip ([0..] :: [Int]) (M.toList dmap)
+                                      (sum_dmap_list, mod_ticks_rev) =
+                                          foldl' (\(dacc, tacc) (domIdx, (domId, di)) ->
+                                                    let domSegs = M.findWithDefault [] domId segsByDom
+                                                        keptBoundary = filter (\r -> r `S.member` cc_rules || r `S.member` promotedRules)
+                                                                              (di_rules di)
+                                                        prims0  = di_prims di
+                                                        rsts0   = di_prim_resets di
+                                                        -- Collapse domain ticks into a single modular tick token
+                                                        -- when there is at least one clock in the domain and
+                                                        -- at least one primitive tick or reset tick.
+                                                        (prims', rsts', tacc') =
+                                                            case (di_clocks di, null prims0 && null rsts0) of
+                                                              (clk0:_, False) ->
+                                                                let tid = mkModTickId domIdx
+                                                                    tok_prim = [(emptyId, (tid, clk0))]
+                                                                    tok_rst  = if null rsts0 then [] else [(emptyId, tid)]
+                                                                    mt = SimModTick { smt_mod_name    = modName
+                                                                                    , smt_dom_idx     = domIdx
+                                                                                    , smt_prims       = prims0
+                                                                                    , smt_prim_resets = rsts0
+                                                                                    }
+                                                                in (tok_prim, tok_rst, mt : tacc)
+                                                              _ -> (prims0, rsts0, tacc)
+                                                        di' = di { di_rules       = domSegs ++ keptBoundary
+                                                                 , di_prims       = prims'
+                                                                 , di_prim_resets = rsts'
+                                                                 }
+                                                    in ((domId, di') : dacc, tacc'))
+                                                 ([], []) indexedDoms
+                                      sum_dmap = M.fromList sum_dmap_list
+                                      mod_ticks = reverse mod_ticks_rev
 
-                         -- Only boundary-to-boundary conflicts remain visible to parent
-                         sum_conflicts =
-                             M.fromList
-                               [ (r, filter isBoundaryRuleId bs)
-                               | (r, bs) <- M.toList (csi_conflicts csi)
-                               , isBoundaryRuleId r
-                               ]
-
-                         -- Only boundary-to-boundary disjointness remains visible to parent
-                         sum_drdb =
-                             M.fromList
-                               [ (r, S.filter isBoundaryRuleId ds)
-                               | (r, ds) <- M.toList local_drdb
-                               , isBoundaryRuleId r
-                               ]
-
-                         -- Only boundary-to-boundary rule relations remain (internal FFunc edges were
-                         -- already stripped from smap before segmentation).
-                         sum_rrmap =
-                             M.filterWithKey (\(r1, r2) _ -> isBoundaryRuleId r1 && isBoundaryRuleId r2)
-                                             raw_rrmap
-
-                         -- Update each clock domain's di_rules, di_prims, and di_prim_resets
-                         segsByDom = foldl' (\m (idx, domId, _) ->
-                                               M.insertWith (++) domId [mkModSegId idx] m)
-                                            M.empty (reverse indexedSegs)
-                         indexedDoms = zip [0..] (M.toList dmap)
-                         (sum_dmap_list, mod_ticks_rev) =
-                             foldl' (\(dacc, tacc) (domIdx, (domId, di)) ->
-                                       let domSegs = M.findWithDefault [] domId segsByDom
-                                           keptCC  = filter (`S.member` cc_rules) (di_rules di)
-                                           prims0  = di_prims di
-                                           rsts0   = di_prim_resets di
-                                           -- Collapse domain ticks into a single modular tick token
-                                           -- when there is at least one clock in the domain and
-                                           -- at least one primitive tick or reset tick.
-                                           (prims', rsts', tacc') =
-                                               case (di_clocks di, null prims0 && null rsts0) of
-                                                 (clk0:_, False) ->
-                                                   let tid = mkModTickId domIdx
-                                                       tok_prim = [(emptyId, (tid, clk0))]
-                                                       tok_rst  = if null rsts0 then [] else [(emptyId, tid)]
-                                                       mt = SimModTick { smt_mod_name    = modName
-                                                                       , smt_dom_idx     = domIdx
-                                                                       , smt_prims       = prims0
-                                                                       , smt_prim_resets = rsts0
-                                                                       }
-                                                   in (tok_prim, tok_rst, mt : tacc)
-                                                 _ -> (prims0, rsts0, tacc)
-                                           di' = di { di_rules       = domSegs ++ keptCC
-                                                    , di_prims       = prims'
-                                                    , di_prim_resets = rsts'
-                                                    }
-                                       in ((domId, di') : dacc, tacc'))
-                                    ([], []) indexedDoms
-                         sum_dmap = M.fromList sum_dmap_list
-                         mod_ticks = reverse mod_ticks_rev
-
-                         sum_csi = CombSchedInfo {
-                                       csi_conflicts = sum_conflicts,
-                                       csi_drdb = sum_drdb,
-                                       csi_sched_map = sum_smap_final,
-                                       csi_rule_rel_map = sum_rrmap,
-                                       csi_domain_info_map = sum_dmap
-                                   }
-                     in if not allMEEdgesSafe
-                        then Nothing
-                        else Just (sum_csi, segs, mod_ticks)
+                                      sum_csi = CombSchedInfo {
+                                                    csi_conflicts = sum_conflicts,
+                                                    csi_drdb = sum_drdb,
+                                                    csi_sched_map = sum_smap_final,
+                                                    csi_rule_rel_map = sum_rrmap,
+                                                    csi_domain_info_map = sum_dmap
+                                                }
+                                  in dbg ("OK (int=" ++ show internal_count ++ ", bnd=" ++ show boundary_count ++ ", segs=" ++ show (length indexedSegs) ++ ", prom=" ++ show (S.size promotedRules) ++ ")") $
+                                     Just (sum_csi, segs, mod_ticks)
+    in if not all_ungated
+       then dbg "SKIP gated-clocks" Nothing
+       else trySummarize 0 S.empty
 
 -- (from which we'll just take the CSI associated with the top
 -- module type, but the others are in the map for merging along
