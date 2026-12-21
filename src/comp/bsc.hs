@@ -12,11 +12,11 @@ import System.IO(hFlush, stdout, hPutStr, stderr, hGetContents, hClose, hSetBuff
 import System.IO.Error(ioeGetErrorString)
 import System.IO(hSetEncoding, utf8)
 import System.Posix.Files(fileMode,  unionFileModes, ownerExecuteMode, groupExecuteMode, setFileMode, getFileStatus, fileAccess)
-import System.Directory(getDirectoryContents, doesFileExist, getCurrentDirectory)
+import System.Directory(getDirectoryContents, doesFileExist, getCurrentDirectory, findExecutable, getFileSize)
 import System.Time(getClockTime, ClockTime(TOD)) -- XXX: from old-time package
 import Data.Char(isSpace, toLower, ord)
 import Data.List(intersect, nub, partition, intersperse, sort,
-            isPrefixOf, isSuffixOf, unzip5, intercalate, foldl')
+            isPrefixOf, isSuffixOf, isInfixOf, unzip5, intercalate, foldl')
 import Data.Time.Clock.POSIX(getPOSIXTime)
 import Data.Maybe(isJust, isNothing)
 import Numeric(showOct)
@@ -1610,22 +1610,40 @@ reuseBluesimCFile flags oName = do
 -- returns the name of the object file created
 compileBluesimCFile :: ErrorHandle -> Flags -> String -> IO String
 compileBluesimCFile errh flags cName = do
-    (cmd, oName, msg) <- cmdCompileBluesimCFile flags cName
+    (cmd, oName, msg) <- cmdCompileBluesimCFile flags [] cName
     execCmd errh flags cmd
     unless (quiet flags) $ putStrLnF msg
     return oName
+
+-- Decide whether a Bluesim .cxx file is a hot execution translation unit
+-- eligible for selective -O2 under BSC_SIM_OPT_HOT=1.
+isHotSimCxx :: String -> IO Bool
+isHotSimCxx cName =
+    let base = baseName cName
+    in if "_part_" `isInfixOf` base || "model_" `isPrefixOf` base
+       then return True
+       else do
+         mSz <- CE.try (getFileSize cName) :: IO (Either CE.IOException Integer)
+         case mSz of
+           Right sz -> return (sz <= 200000)
+           Left _   -> return False
 
 -- construct the command for compiling a Bluesim CXX file
 -- and return the name of the object file
 -- and the message to display to the user
 -- (this is shared by the serial and parallel compilation paths)
-cmdCompileBluesimCFile :: Flags -> String -> IO (String, String, String)
-cmdCompileBluesimCFile flags cName = do
+cmdCompileBluesimCFile :: Flags -> [String] -> String -> IO (String, String, String)
+cmdCompileBluesimCFile flags extraSws cName = do
     systemc <- getEnvDef "SYSTEMC" ""
+    hotOpt <- fmap (== Just "1") (lookupEnv "BSC_SIM_OPT_HOT")
     let engine = if (genSysC flags) && ("_systemc" `isSuffixOf` (dropSuf cName))
                  then "SystemC"
                  else "Bluesim"
     let oName = mkObjName Nothing "" (dropSuf cName)
+    hotFlag <- if hotOpt && engine == "Bluesim"
+               then do isHot <- isHotSimCxx cName
+                       return (if isHot then ["-O2"] else ["-O0"])
+               else return []
     -- show is used for quoting
     let incflags = ["-I" ++ show (bluespecDir flags) ++ "/Bluesim"] ++
                    (if ((engine == "SystemC") && (systemc /= ""))
@@ -1643,12 +1661,57 @@ cmdCompileBluesimCFile flags cName = do
         -- show is used for quoting
         opts = map show (cxxFlags flags)
         files = [show (mangleFileName cName)]
-    cmd <- cmdCXXCompile flags (opts ++ switches) files
+    cmd <- cmdCXXCompile flags (opts ++ extraSws ++ hotFlag ++ switches) files
     let cNameRel = getRelativeFilePath cName
     -- we lie here and mention both header and object (un-mangled name)
     let msg = engine ++ " object created: " ++ (dropSuf cNameRel) ++
               ".{" ++ hSuffix ++ "," ++ objSuffix ++ "}"
     return (cmd, oName, msg)
+
+-- Try to precompile bluesim_primitives.h once into a PCH for faster parallel C++ builds.
+-- Returns (extraFlagsToPass, cleanupAction). Non-fatal: falls back to ([], return ()) on failure.
+tryBuildBluesimPCH :: Flags -> FilePath -> IO ([String], IO ())
+tryBuildBluesimPCH flags pchDir = do
+    noPch <- fmap (== Just "1") (lookupEnv "BSC_NO_PCH")
+    hotOpt <- fmap (== Just "1") (lookupEnv "BSC_SIM_OPT_HOT")
+    if noPch || hotOpt || genSysC flags
+      then return ([], return ())
+      else do
+        comp <- getEnvDef "CXX" dfltCxxCompile
+        mVer <- CE.try (readCreateProcessWithExitCode (proc comp ["--version"]) "")
+                  :: IO (Either CE.SomeException (ExitCode, String, String))
+        let isClang = case mVer of
+                        Right (ExitSuccess, outStr, errStr) ->
+                          "clang" `isInfixOf` map toLower (outStr ++ errStr)
+                        _ -> "clang" `isInfixOf` map toLower comp
+            hdrPath = bluespecDir flags ++ "/Bluesim/bluesim_primitives.h"
+            incFlag = "-I" ++ show (bluespecDir flags) ++ "/Bluesim"
+            opts = map show (cxxFlags flags)
+        if isClang
+          then do
+            let ignoreErr :: CE.SomeException -> IO ()
+                ignoreErr _ = return ()
+                pchPath = pchDir ++ "/bluesim_primitives.h.pch"
+                sws = opts ++ [incFlag, "-Wno-uninitialized", "-fPIC", "-x", "c++-header", "-o", show pchPath]
+            cmd <- cmdCXXCompile flags sws [show hdrPath]
+            rc <- system (cmd ++ " >/dev/null 2>&1")
+            if rc == ExitSuccess
+              then return (["-include-pch", show pchPath],
+                           when (not (cDebug flags)) $
+                             CE.catch (system ("rm -f " ++ show pchPath) >> return ()) ignoreErr)
+              else return ([], return ())
+          else do
+            let ignoreErr :: CE.SomeException -> IO ()
+                ignoreErr _ = return ()
+                gchPath = pchDir ++ "/bluesim_primitives.h.gch"
+                sws = opts ++ [incFlag, "-Wno-uninitialized", "-fPIC", "-x", "c++-header", "-o", show gchPath]
+            cmd <- cmdCXXCompile flags sws [show hdrPath]
+            rc <- system (cmd ++ " >/dev/null 2>&1")
+            if rc == ExitSuccess
+              then return (["-I" ++ show pchDir],
+                           when (not (cDebug flags)) $
+                             CE.catch (system ("rm -f " ++ show gchPath) >> return ()) ignoreErr)
+              else return ([], return ())
 
 -- returns the name of the object file created
 compileVPICFile :: ErrorHandle -> Flags -> [String] -> String -> IO String
@@ -1723,8 +1786,19 @@ compileParallelCFiles :: ErrorHandle -> Flags -> Bool ->
 -- avoid having "make" report "nothing to be done"
 compileParallelCFiles errh flags forVerilog toplevel [] [] = return ([], [])
 compileParallelCFiles errh flags forVerilog toplevel gen_cNames user_cNames = do
+    pwd <- getCurrentDirectory
+    let pwdpath = createEncodedFullFilePath "placeholder" pwd
+        prefix = (dirName pwdpath) ++ "/"
+        basename = "compile_" ++ toplevel
+    fname_init <- genFileName mkMakeName (cdir flags) prefix basename
+    let fname = getFullFilePath fname_init
+        pchDir = takeDirectory fname
+    (pchSws, cleanupPch) <-
+        if length gen_cNames >= 12
+        then tryBuildBluesimPCH flags pchDir
+        else return ([], return ())
     let mkBluesimRule cName = do
-          (cmd, oName, msg) <- cmdCompileBluesimCFile flags cName
+          (cmd, oName, msg) <- cmdCompileBluesimCFile flags pchSws cName
           let esc_oName = escMakeTarget oName
               esc_cmd = escMakeRecipe cmd
               esc_msg = escMakeRecipe msg
@@ -1759,14 +1833,6 @@ compileParallelCFiles errh flags forVerilog toplevel gen_cNames user_cNames = do
         <- mapM mkUserRule user_cNames >>= return . unzip3
     let all_target = "all: " ++
                      intercalate " " (gen_esc_oNames ++ user_esc_oNames)
-
-    -- write the makefile
-    pwd <- getCurrentDirectory
-    let pwdpath = createEncodedFullFilePath "placeholder" pwd
-        prefix = (dirName pwdpath) ++ "/"
-        basename = "compile_" ++ toplevel
-    fname_init <- genFileName mkMakeName (cdir flags) prefix basename
-    let fname = getFullFilePath fname_init
         fcontents = intercalate "\n" $
                         [all_target] ++ [""] ++
                         gen_rules ++ [""] ++
@@ -1779,7 +1845,7 @@ compileParallelCFiles errh flags forVerilog toplevel gen_cNames user_cNames = do
         switches = ["-f", show fname, "-j", show jobs]
         targets = ["all"]
     cmd <- cmdMake flags switches targets
-    execCmd errh flags cmd
+    CE.finally (execCmd errh flags cmd) cleanupPch
 
     -- delete the makefile unless in debug mode
     when (not (cDebug flags)) $
@@ -1907,9 +1973,15 @@ cxxLink errh flags toplevel names creation_time = do
                                "bs_" ++ binfmt ++ "_export_map.txt"
         -- this flag doesn't seem to work, so we use a separate call to "strip"
         stripflags = [] -- if (cDebug flags) then [] else ["-Wl,-x"]
-        switches =
+    noLld <- fmap (== Just "1") (lookupEnv "BSC_NO_LLD")
+    lldFlags <- case getBinFmtType of
+                  ELF | not noLld && not (any ("-fuse-ld=" `isPrefixOf`) (linkFlags flags)) -> do
+                    mLld <- findExecutable "ld.lld"
+                    return (maybe [] (\_ -> ["-fuse-ld=lld"]) mLld)
+                  _ -> return []
+    let switches =
           case getBinFmtType of
-            ELF   -> ["-shared", "-fPIC", "-Wl,-Bsymbolic"] ++ libdirflags ++
+            ELF   -> ["-shared", "-fPIC"] ++ lldFlags ++ ["-Wl,-Bsymbolic"] ++ libdirflags ++
                      ["-Wl,--version-script=" ++ exportmap] ++ stripflags ++
                      ["-o", soFile]
             MachO -> ["-dynamiclib", "-fPIC"] ++ libdirflags ++
