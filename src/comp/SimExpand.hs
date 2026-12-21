@@ -32,7 +32,7 @@ import VModInfo
 import Wires(WireProps(..), ClockDomain)
 import Pragma(PProp(..), isAlwaysEn, isEnWhenRdy, RulePragma(..))
 import ASyntax
-import ASyntaxUtil(aSubst, findAExprs, exprFold, getForeignCallNames)
+import ASyntaxUtil(aSubst, findAExprs, exprFold)
 import AScheduleInfo
 import AUses(MethodId(..))
 import Params(isConstAExpr)
@@ -159,15 +159,9 @@ preloadABIHierarchy errh be_verbose ifc_path prim_set topname init_fabis = do
         abinModName (ABinForeignFunc ffi _) = getIdString (ff_name (abffi_foreign_func ffi))
         abinModName (ABinModSchedErr _ _)   = ""
         init_names = S.fromList [ abinModName abi | (_, abi) <- init_fabis ]
-        noInlineNames (ANoInlineFunCall _ _ (ANoInlineFun m _ _ _) _) = [m]
-        noInlineNames _ = []
         extractChildren (ABinMod abi _) =
-            let apkg = abmi_apkg abi
-                submods = [ getVNameString (vName (avi_vmi avi))
-                          | avi <- apkg_state_instances apkg ]
-                ffuncs = getForeignCallNames apkg
-                noinlines = concatMap (findAExprs noInlineNames . adef_expr) (apkg_local_defs apkg)
-            in submods ++ ffuncs ++ noinlines
+            [ getVNameString (vName (avi_vmi avi))
+            | avi <- apkg_state_instances (abmi_apkg abi) ]
         extractChildren _ = []
         forceABin ab@(ABinMod abi _) =
             let apkg = abmi_apkg abi
@@ -322,7 +316,10 @@ simExpandABin errh flags (abi,ver) = do
                      sp_local_defs = mkDefMap defs,
                      sp_rules = apkg_rules apkg,
                      sp_interface = apkg_interface apkg,
-                     sp_schedule = abmi_aschedinfo abi,
+                     sp_schedule = let asi = abmi_aschedinfo abi
+                                   in asi { asi_sched_graph      = []
+                                          , asi_rule_relation_db = RuleRelationDB S.empty M.empty
+                                          },
                      sp_pathinfo = abmi_pathinfo abi,
                      sp_gate_map = gates,
                      sp_schedule_pragmas = apkg_schedule_pragmas apkg

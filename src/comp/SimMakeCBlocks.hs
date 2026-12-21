@@ -223,9 +223,12 @@ simMakeCBlocks flags sim_system =
       -- ----------
       -- build blocks
 
-      -- build all blocks in parallel, keeping top_block at the head
+      -- build all blocks in parallel (largest-first to avoid parallel tail stragglers),
+      -- keeping top_block at the head
+      pkgWeight p = M.size (sp_local_defs p) + length (sp_rules p) * 4
+      sorted_pkgs = sortOn (negate . pkgWeight) pkgs
       all_blocks = parMapNF (onePackageToBlock flags name_map full_dmap full_mmap call_map
-                                               local_inst_maps mod_tick_edges sim_system) pkgs
+                                               local_inst_maps mod_tick_edges sim_system) sorted_pkgs
       (top_blocks, other_blocks) = partition (\b -> sb_name b == top_mod_name) all_blocks
       top_block    = case top_blocks of
                        (b:_) -> b
@@ -966,14 +969,22 @@ mkScheduleStmts flags mod_segs mod_tick_edges top_ifc top_vmeth_set top_ameth_se
       mkStmt = mkSchedStmts top_ifc top_vmeth_set top_ameth_set
                             inst_map full_def_map non_prim_calls
                             gate_substs sched_conflicts sched_ME_inhibits
+      parConcatMkStmt ns =
+          let n = length ns
+          in if n < 512
+             then concatMap mkStmt ns
+             else let chunkSz = max 64 ((n + 15) `div` 16)
+                      splitChunks [] = []
+                      splitChunks xs = let (h, t) = splitAt chunkSz xs in h : splitChunks t
+                  in concat (parMapNF (concatMap mkStmt) (splitChunks ns))
       (pos_rule_stmts, neg_rule_stmts) =
           if (ss_posedge sim_sched)
-          then (stableOrdNub (concatMap mkStmt edge_sched_order), [])
-          else ([], stableOrdNub (concatMap mkStmt edge_sched_order))
+          then (stableOrdNub (parConcatMkStmt edge_sched_order), [])
+          else ([], stableOrdNub (parConcatMkStmt edge_sched_order))
       (after_posedge_stmts, after_negedge_stmts) =
           if (ss_posedge sim_sched)
-          then (stableOrdNub (concatMap mkStmt early_sched_order), [])
-          else ([], stableOrdNub (concatMap mkStmt early_sched_order))
+          then (stableOrdNub (parConcatMkStmt early_sched_order), [])
+          else ([], stableOrdNub (parConcatMkStmt early_sched_order))
 
       -- determine all ids used in the schedule
       used_ids = S.fromList $ (concatMap defs_read

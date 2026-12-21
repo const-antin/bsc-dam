@@ -1,6 +1,6 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE DeriveDataTypeable #-}
-module VModInfo(VModInfo, mkVModInfo,
+module VModInfo(VModInfo, mkVModInfo, mkVModInfoUnchecked,
                 vName, vClk, vRst, vArgs, vFields, vSched, vPath,
                 VName(..), VPort, VSchedInfo, VMethodConflictInfo,
                 VPathInfo(..), VeriPortProp(..),
@@ -577,6 +577,13 @@ data VModInfo = VModInfo {
         vPath  :: VPathInfo
         }
         deriving (Show, Ord, Eq, Generic.Data, Generic.Typeable)
+
+-- Unchecked constructor for deserializing already-validated .bo/.ba VModInfos
+-- (avoids O(M^2) method-pair Set reconstruction on every repeated submodule instance).
+mkVModInfoUnchecked :: VName -> VClockInfo -> VResetInfo ->
+                       [VArgInfo] -> [VFieldInfo] ->
+                       VSchedInfo -> VPathInfo -> VModInfo
+mkVModInfoUnchecked = VModInfo
 
 mkVModInfo :: VName -> VClockInfo -> VResetInfo ->
               [VArgInfo] -> [VFieldInfo] ->
