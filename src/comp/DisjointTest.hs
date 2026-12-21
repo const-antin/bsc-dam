@@ -217,8 +217,8 @@ getParYicesWorkers minThresh nItems
           let req = case mEnv of
                       Just "0"     -> 1
                       Just "false" -> 1
-                      Just s       -> maybe (min 32 procs) (max 1 . min 64) (readMaybe s)
-                      Nothing      -> min 32 procs
+                      Just s       -> maybe (min 8 procs) (max 1 . min 64) (readMaybe s)
+                      Nothing      -> min 8 procs
           return (min req (max 1 (nItems `div` max 16 (minThresh `div` 2))))
 #else
       return 1

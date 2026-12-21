@@ -31,10 +31,10 @@ getParWorkers = do
         mJobs <- lookupEnv "BSC_JOBS"
         case mJobs >>= readMaybe of
           Just n | n >= 1 -> return n
-          _               -> return (min caps 16)
+          _               -> return (min caps 8)
 
 -- | Determine the number of parallel worker processes for bsc -u.
--- Uses OS processor count (independent of parent RTS -N1) capped at 32,
+-- Uses OS processor count (independent of parent RTS -N1) capped at 8,
 -- unless overridden by BSC_JOBS.
 getParProcessWorkers :: IO Int
 getParProcessWorkers = do
@@ -43,9 +43,9 @@ getParProcessWorkers = do
       Just n | n >= 1 -> return n
       _               -> do
         procs <- getNumProcessors
-        return (min (max 1 procs) 32)
+        return (min (max 1 procs) 8)
 
--- | Dynamically scale GHC RTS capabilities strictly ONE-WAY upward (1 -> min(procs, 16))
+-- | Dynamically scale GHC RTS capabilities strictly ONE-WAY upward (1 -> min(procs, 8))
 -- when entering multi-threaded in-process passes (bsc -e). Never lowers capabilities
 -- (avoiding the GHC 9.6 Linux futex deadlock on downward setNumCapabilities) and
 -- leaves single-threaded passes (MHS/NODEWORKER) at -N1 with zero STW GC overhead.
@@ -58,7 +58,7 @@ enableParCapabilities = do
       let maxProcs = max 1 procs
           target = case mJobs >>= readMaybe of
                      Just n | n >= 1 -> min n maxProcs
-                     _               -> min maxProcs 16
+                     _               -> min maxProcs 8
       when (target > 1) $ setNumCapabilities target
 
 -- | Execute an IO action over a list in parallel using a bounded worker pool,
