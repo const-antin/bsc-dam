@@ -1766,7 +1766,26 @@ symOrd (str1,sym1) (str2,sym2) =
 simCCBlockToClassDefinition :: SBMap -> M.Map (Bool,AId) ClockDomain ->
                                SimCCBlock -> StmtsConv
 simCCBlockToClassDefinition sb_map sch_map sb =
-  do let scope = Just (pfxMod ++ (sb_name sb))
+  do let has_mod_segs = any (\(mcd, _) -> isNothing mcd) (sb_rules sb)
+         wideDefsOf b =
+             let defs = sb_publicDefs b ++ sb_privateDefs b
+                 ports = [ (t, vName_to_id vn) | (t, _, vn) <- sb_methodPorts b ]
+             in map snd $ filter isWideDef (defs ++ ports)
+         collectDescWDefs prefix cur_sb =
+             concat [ let inst_s = getIdString inst_id
+                          full_p = if null prefix then inst_s else prefix ++ "." ++ inst_s
+                      in case M.lookup child_sbid sb_map of
+                           Just child_sb | not (isPrimBlock child_sbid) ->
+                             let wds = wideDefsOf child_sb
+                                 here = if null wds then [] else [(full_p, wds)]
+                             in here ++ collectDescWDefs full_p child_sb
+                           _ -> []
+                    | (child_sbid, inst_id, _) <- sb_state cur_sb
+                    ]
+     when has_mod_segs $ do
+       let desc_wmap = M.fromList (collectDescWDefs "" sb)
+       modify (\s -> s { blk_wdata = M.union (blk_wdata s) desc_wmap })
+     let scope = Just (pfxMod ++ (sb_name sb))
          state_defs = map (addSBArgs sb_map) (sb_state sb)
          task_id_set = S.fromList (sb_taskDefs sb)
          pub_def_inits = mapMaybe (mkCtorInit task_id_set) (sb_publicDefs sb)

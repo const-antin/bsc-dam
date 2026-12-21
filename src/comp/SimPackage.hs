@@ -14,6 +14,7 @@ module SimPackage(
                   SimModSegment(..),
                   SimModTick(..),
                   useModularSchedule,
+                  useModularDebug,
                   mkModSegId,
                   parseModSegId,
                   isModSegId,
@@ -95,6 +96,12 @@ data SimModSegment =
 useModularSchedule :: Bool
 useModularSchedule = unsafePerformIO $ do
     mv <- lookupEnv "BSC_MODULAR_SCHEDULE"
+    return (mv == Just "1" || mv == Just "true")
+
+{-# NOINLINE useModularDebug #-}
+useModularDebug :: Bool
+useModularDebug = unsafePerformIO $ do
+    mv <- lookupEnv "BSC_MODULAR_DEBUG"
     return (mv == Just "1" || mv == Just "true")
 
 modSegPrefix :: String
