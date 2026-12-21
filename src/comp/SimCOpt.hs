@@ -11,6 +11,8 @@ import ABinUtil(InstModMap)
 import ErrorUtil(internalError)
 import Util(mapSnd)
 import SimPrimitiveModules(isPrimitiveModule)
+import Eval(NFData(..), rnf2)
+import ParUtil(parMapNF)
 
 import Data.Maybe(maybeToList)
 import Data.Either(partitionEithers)
@@ -28,7 +30,7 @@ simCOpt :: Flags -> InstModMap ->
            ([SimCCBlock], [SimCCSched], [SimCCClockGroup], SimCCGateInfo)
 simCOpt flags instmodmap (blocks, scheds, clk_groups, gate_info) =
   let (blocks1,scheds1) = moveDefsOntoStack flags instmodmap (blocks,scheds)
-      blocks2           = map (mapBlockFns removeUnusedLocals) blocks1
+      blocks2           = parMapNF (mapBlockFns removeUnusedLocals) blocks1
       scheds2           = map (mapSchedFns removeUnusedLocals) scheds1
   in (blocks2, scheds2, clk_groups, gate_info)
 
@@ -38,6 +40,9 @@ simCOpt flags instmodmap (blocks, scheds, clk_groups, gate_info) =
 
 type FnLoc = (String,Bool)  -- fn name, is_schedule
 data DefRecord = DF (S.Set FnLoc) (S.Set FnLoc)  -- writers, readers
+
+instance NFData DefRecord where
+    rnf (DF ws rs) = rnf2 ws rs
 
 printFnLoc :: FnLoc -> Doc
 printFnLoc (s,_) = text s
@@ -115,24 +120,23 @@ moveDefsOntoStack flags instmodmap (blocks,scheds) =
                     Just next_sbid -> go next_sbid segs
                     Nothing        -> Nothing
 
-      -- find all defs used in the blocks (both local and cross-block via modular step_seg_*)
-      (local_block_refs, cross_block_refs) =
-          let classify b (aid, dr) =
+      -- find all defs used in the blocks in parallel (both local and cross-block via modular step_seg_*)
+      per_block_refs = parMapNF (\b ->
+          let classify (aid, dr) =
                   let q = getIdQualString aid
                   in if null q
                      then Left ((sb_id b, aid), dr)
                      else case resolveChildSBId (sb_id b) q of
                             Just target_sbid -> Right ((target_sbid, unQualId aid), dr)
                             Nothing          -> Left ((sb_id b, aid), dr)
-              all_classified =
-                  [ classify b ref
-                  | b <- blocks
-                  , let fns = (get_rule_fns b) ++ (get_method_fns b) ++ (sb_resets b)
-                  , ref <- concatMap (getFnRefs False) fns
-                  ]
-          in partitionEithers all_classified
-      block_defs = M.fromListWith combine_refs (local_block_refs ++ cross_block_refs)
-      cross_block_defs = S.fromList (map fst cross_block_refs)
+              fns = (get_rule_fns b) ++ (get_method_fns b) ++ (sb_resets b)
+              (loc_refs, x_refs) = partitionEithers [ classify ref | ref <- concatMap (getFnRefs False) fns ]
+              loc_map = M.fromListWith combine_refs loc_refs
+              x_map   = M.fromListWith combine_refs x_refs
+          in (loc_map, x_map)) blocks
+      block_defs = M.unionsWith combine_refs
+                     (map fst per_block_refs ++ map snd per_block_refs)
+      cross_block_defs = S.unions (map (M.keysSet . snd) per_block_refs)
 
       -- find all defs used in the schedule functions
       modsbmap = M.fromList [ (sb_name b, b) | b <- blocks ]
@@ -284,29 +288,28 @@ moveDefsOntoStack flags instmodmap (blocks,scheds) =
                                  ]
               body = map (renameIds idmap) ((concat new_defs) ++ (sf_body fn))
           in fn { sf_body = body }
-      blocks' = [ b { sb_publicDefs  = pubs'
-                    , sb_privateDefs = privs'
-                    , sb_methodPorts = ports
-                    , sb_rules       = rls
-                    , sb_methods     = meths
-                    }
-                | b <- blocks
-                , let sbid  = sb_id b
-                , let pubs  = filter ((isNotDeleted sbid) . snd) (sb_publicDefs b)
-                , let privs = filter ((isNotDeleted sbid) . snd) (sb_privateDefs b)
-                , let (promoted_privs, privs') =
-                        partition (\(_, aid) -> S.member (sbid, aid) cross_block_defs) privs
-                , let pubs' = if null promoted_privs
+      blocks' = parMapNF (\b ->
+                  let sbid  = sb_id b
+                      pubs  = filter ((isNotDeleted sbid) . snd) (sb_publicDefs b)
+                      privs = filter ((isNotDeleted sbid) . snd) (sb_privateDefs b)
+                      (promoted_privs, privs') =
+                          partition (\(_, aid) -> S.member (sbid, aid) cross_block_defs) privs
+                      pubs' = if null promoted_privs
                               then pubs
                               else sortOn (getIdBaseString . snd) (pubs ++ promoted_privs)
-                , let ports = filter ((isNotDeleted sbid) . sndOf3) (sb_methodPorts b)
-                , let rls   = [ (mcd, mapSnd (moveDefs (Just sbid)) fns)
+                      ports = filter ((isNotDeleted sbid) . sndOf3) (sb_methodPorts b)
+                      rls   = [ (mcd, mapSnd (moveDefs (Just sbid)) fns)
                               | (mcd, fns) <- sb_rules b
                               ]
-                , let meths = [ (mcd, mapSnd (moveDefs (Just sbid)) fns)
-                              | (mcd,fns) <- sb_methods b
+                      meths = [ (mcd, mapSnd (moveDefs (Just sbid)) fns)
+                              | (mcd, fns) <- sb_methods b
                               ]
-                ]
+                  in b { sb_publicDefs  = pubs'
+                       , sb_privateDefs = privs'
+                       , sb_methodPorts = ports
+                       , sb_rules       = rls
+                       , sb_methods     = meths
+                       }) blocks
       scheds' = [ s { sched_fn = moveDefs Nothing (sched_fn s)
                     , sched_after_fn = fmap (moveDefs Nothing) (sched_after_fn s)
                     }
@@ -330,10 +333,7 @@ dropTopInst a = let q = (dropWhile (/= '.')) (getIdQualString a)
 
 removeUnusedLocals :: SimCCFn -> SimCCFn
 removeUnusedLocals fn =
-    let used_defs = S.fromList [ aid
-                               | (aid, DF wr rd) <- getFnRefs False fn
-                               , not (S.null rd)
-                               ]
+    let used_defs = S.fromList (concatMap defs_read (sf_body fn))
         action_values = S.fromList [ aid | (SFSAssignAction _ aid _ _) <- sf_body fn ]
         keep_defs = (used_defs `S.union` action_values)
 

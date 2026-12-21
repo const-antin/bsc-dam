@@ -20,9 +20,10 @@ import FStringCompat(mkFString, concatFString)
 import PreStrings(fsUnderscore, fsEmpty)
 import SCC(tsort)
 import Util
+import ParUtil(parMapNF)
 
 import Data.Maybe(mapMaybe, isJust, fromJust, fromMaybe, maybeToList)
-import Data.List(partition, nub, union, find, sortBy, sortOn, isPrefixOf, (\\))
+import Data.List(partition, nub, union, find, sortBy, sortOn, isPrefixOf)
 import qualified Data.Map as M
 import qualified Data.Set as S
 
@@ -49,7 +50,7 @@ type MethMap = M.Map AId ( Maybe VName            -- enable
 type ModMethMap = M.Map String MethMap
 
 -- map from module names to rule method calls
-type CallMap = M.Map String [(ARuleId, [AId])]
+type CallMap = M.Map String (M.Map ARuleId [AId])
 
 findModDef :: ModDefMap -> String -> DefMap
 findModDef mdmap inst =
@@ -123,36 +124,51 @@ simMakeCBlocks flags sim_system =
       getCalls :: String -> AMethodId -> [(AId,AMethodId)]
       getCalls pkg_name mid =
         M.findWithDefault [] (pkg_name, unQualId mid) method_map
-      getAllCalls :: SimPackage -> (AId,AMethodId) -> [AId]
-      getAllCalls root (mod,mid) =
-        case (findSubPkg sim_system root mod) of
-          (Just root') -> let p_name = getModuleName root'
-                              cs     = getCalls p_name mid
-                              locals = [ setIdQualString m (getIdString o) | (o,m) <- cs ]
-                              subs   = [ map (addToQual (getIdString o)) (getAllCalls root' (o,m))
-                                       | (o,m) <- cs ]
-                          in  nub $ locals ++ (concat subs)
-          Nothing      -> []
+      top_mod_name = getModuleName top_pkg
+      -- Memoized transitive method calls per (module name, method Id)
+      all_meth_calls :: M.Map (String, AMethodId) [AId]
+      all_meth_calls = M.fromList
+          [ ((p_name, m_name), computeMethCalls p m_name)
+          | p <- pkgs
+          , let p_name = getModuleName p
+          , m <- sp_interface p
+          , let m_name = aif_name m
+          ]
+      computeMethCalls root mid =
+          let p_name = getModuleName root
+              cs     = getCalls p_name mid
+              locals = [ setIdQualString m (getIdString o) | (o,m) <- cs ]
+              subs   = [ case findSubPkg sim_system root o of
+                           Just root' ->
+                             let sub_cs = M.findWithDefault [] (getModuleName root', unQualId m) all_meth_calls
+                             in map (addToQual (getIdString o)) sub_cs
+                           Nothing -> []
+                       | (o,m) <- cs
+                       ]
+          in stableOrdNub (locals ++ concat subs)
       actionCalls :: SimPackage -> ARule -> [AId]
       actionCalls root r =
         let actions = [ (o,m) | (ACall o m _) <- arule_actions r ]
             locals  = [ setIdQualString m (getIdString o) | (o,m) <- actions ]
-            subs    = [ map (addToQual (getIdString o)) (getAllCalls root (o,m))
+            subs    = [ case findSubPkg sim_system root o of
+                          Just root' ->
+                            let sub_cs = M.findWithDefault [] (getModuleName root', unQualId m) all_meth_calls
+                            in map (addToQual (getIdString o)) sub_cs
+                          Nothing -> []
                       | (o,m) <- actions
                       ]
-        in  nub $ locals ++ (concat subs)
-      rule_calls = [ (p_name, calls)
-                   | p <- pkgs
-                   , let p_name = getModuleName p
-                   , let calls = [ (arule_id r, actionCalls p r)
+        in  stableOrdNub (locals ++ concat subs)
+      rule_calls = parMapNF (\p ->
+                     let p_name = getModuleName p
+                         calls = [ (arule_id r, actionCalls p r)
                                  | r <- sp_rules p
                                  ] ++
-                                 (if (p == top_pkg)
+                                 (if (p_name == top_mod_name)
                                   then [ (arule_id r, actionCalls p r)
                                        | r <- concatMap aIfaceRules top_ameths
                                        ]
                                   else [])
-                   ]
+                     in (p_name, M.fromList calls)) pkgs
       call_map = M.fromList rule_calls
 
       -- Compute which modular tick domains actually have posedge / negedge ticks
@@ -207,15 +223,14 @@ simMakeCBlocks flags sim_system =
       -- ----------
       -- build blocks
 
-      -- build the top package separately
-      top_block    = onePackageToBlock flags name_map full_dmap full_mmap call_map mod_tick_edges sim_system top_pkg
+      -- build all blocks in parallel, keeping top_block at the head
+      all_blocks = parMapNF (onePackageToBlock flags name_map full_dmap full_mmap call_map
+                                               local_inst_maps mod_tick_edges sim_system) pkgs
+      (top_blocks, other_blocks) = partition (\b -> sb_name b == top_mod_name) all_blocks
+      top_block    = case top_blocks of
+                       (b:_) -> b
+                       []    -> internalError "simMakeCBlocks: missing top_block"
       top_block_id = sb_id top_block
-
-      -- build the rest
-      other_blocks  = [ onePackageToBlock flags name_map full_dmap full_mmap call_map mod_tick_edges sim_system pkg
-                      | pkg <- pkgs
-                      , pkg /= top_pkg
-                      ]
 
       -- ----------
       -- build schedules
@@ -282,8 +297,10 @@ getExprIds in_sched def_map known (_:es) = getExprIds in_sched def_map known es
 
 -- Create the SimCCBlock for a SimPackage
 onePackageToBlock :: Flags -> NameMap -> ModDefMap -> ModMethMap -> CallMap ->
-                     M.Map (String, Int) (Bool, Bool) -> SimSystem -> SimPackage -> SimCCBlock
-onePackageToBlock flags name_map full_dmap full_meth_map call_map mod_tick_edges ss pkg =
+                     M.Map String InstModMap -> M.Map (String, Int) (Bool, Bool) ->
+                     SimSystem -> SimPackage -> SimCCBlock
+onePackageToBlock flags name_map full_dmap full_meth_map call_map
+                  local_inst_maps mod_tick_edges ss pkg =
   let
       -- ----------
       -- package fields
@@ -466,20 +483,7 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map mod_tick_edges
           if null mod_segs
           then []
           else
-            let pkg_by_name = M.fromList [ (getModuleName p, p) | p <- M.elems (ssys_packages ss) ]
-                buildLocalInstMap prefix cur_pkg =
-                    let cur_name = getModuleName cur_pkg
-                        avis = M.elems (sp_state_instances cur_pkg)
-                        sub_entries = concatMap (\avi ->
-                            let inst_s = getIdString (avi_vname avi)
-                                full_p = if null prefix then inst_s else prefix ++ "." ++ inst_s
-                                m_name = getVNameString (vName (avi_vmi avi))
-                                child_rec = case M.lookup m_name pkg_by_name of
-                                              Just cp -> buildLocalInstMap full_p cp
-                                              Nothing -> []
-                            in (full_p, m_name) : child_rec) avis
-                    in (prefix, cur_name) : sub_entries
-                local_inst_map = M.fromList (buildLocalInstMap "" pkg)
+            let local_inst_map = M.findWithDefault M.empty class_name local_inst_maps
                 isNotPrimLocal q m =
                     let inst = if null q then getIdQualString m else q ++ "." ++ getIdQualString m
                     in case M.lookup inst local_inst_map of
@@ -487,7 +491,7 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map mod_tick_edges
                          Nothing -> False
                 lookupLocalCalls r =
                     let q = getIdQualString r
-                    in case M.lookup q local_inst_map >>= \m -> M.lookup m call_map >>= lookup (unQualId r) of
+                    in case M.lookup q local_inst_map >>= \m -> M.lookup m call_map >>= M.lookup (unQualId r) of
                          Just cs -> filter (isNotPrimLocal q) cs
                          Nothing -> []
                 mkSegFn seg =
@@ -535,8 +539,10 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map mod_tick_edges
                                 rl_rdys = [ (setIdBase m fsEmpty, unQualId (mkRdyId m))
                                           | m <- lookupLocalCalls qual_rid
                                           ]
+                                wf_rdy_set = S.fromList wf_rdys
                                 rdy_calls = [ scopeFn (SFSMethodCall obj rdy [])
-                                            | (obj, rdy) <- (nub rl_rdys) \\ wf_rdys
+                                            | p@(obj, rdy) <- stableOrdNub rl_rdys
+                                            , p `S.notMember` wf_rdy_set
                                             ]
                             in rdy_calls ++ qual_stmts2
                         body = stableOrdNub (concatMap emitNode (sms_nodes seg))
@@ -925,7 +931,7 @@ mkScheduleStmts flags mod_segs mod_tick_edges top_ifc top_vmeth_set top_ameth_se
       rules = concatMap (di_rules . snd) domain_infos
       lookupMethods r = do mod   <- M.lookup (getIdQualString r) inst_map
                            calls <- M.lookup mod call_map
-                           lookup (unQualId r) calls
+                           M.lookup (unQualId r) calls
       calls_by_rule = M.fromList $
                       [ (r, maybe [] id (lookupMethods r))
                       | r <- (rules ++ (S.toList top_ameth_set)) -- XXX unnecessary conversion
@@ -942,8 +948,9 @@ mkScheduleStmts flags mod_segs mod_tick_edges top_ifc top_vmeth_set top_ameth_se
                         calls_by_rule
 
       -- partition sched_order into early_sched_order and edge_sched_order
-      isEarlyNode (Exec rid)  = rid `elem` (ss_early_rules sim_sched)
-      isEarlyNode (Sched rid) = rid `elem` (ss_early_rules sim_sched)
+      early_set = S.fromList (ss_early_rules sim_sched)
+      isEarlyNode (Exec rid)  = rid `S.member` early_set
+      isEarlyNode (Sched rid) = rid `S.member` early_set
       (early_sched_order, edge_sched_order) = partition isEarlyNode sched_order
 
       -- build the schedule statements
@@ -1022,6 +1029,7 @@ mkScheduleStmts flags mod_segs mod_tick_edges top_ifc top_vmeth_set top_ameth_se
       neg_tick_stmts = buildTickStmts mod_tick_edges False inst_map prims
 
       -- build the conditional reset tick stmts
+      top_gate_set = S.fromList top_gates
       inst_clk_map = M.fromList [((i,c), ac) | (i,(c,ac)) <- prims]
       addGateInfo (inst,clk) =
           let gate = case M.lookup (inst,clk) inst_clk_map of
@@ -1030,7 +1038,7 @@ mkScheduleStmts flags mod_segs mod_tick_edges top_ifc top_vmeth_set top_ameth_se
                            case (aclock_gate ac) of
                              -- XXX might be cheaper to test that the Id
                              -- XXX qualifier is empty?
-                             (ASPort _ portId) | portId `elem` top_gates
+                             (ASPort _ portId) | portId `S.member` top_gate_set
                                -> aTrue
                              g -> g
                        Nothing -> internalError $ "mkScheduleStmts: no primitive info for " ++ (ppReadable inst) ++ " with clock " ++ (ppReadable clk)
@@ -1326,8 +1334,10 @@ mkActionMethodSchedStmts top_ifc top_vmeth_set top_ameth_set inst_map
       meth_rdys = [ (setIdBase m fsEmpty, unQualId (mkRdyId m))
                   | m <- method_calls
                   ]
+      wf_rdy_set = S.fromList wf_rdys
       rdy_calls = [ addScope inst (SFSMethodCall obj rdy [])
-                  | (obj,rdy) <- (nub meth_rdys) \\ wf_rdys
+                  | p@(obj,rdy) <- stableOrdNub meth_rdys
+                  , p `S.notMember` wf_rdy_set
                   ]
 
       -- ----------
@@ -1419,8 +1429,10 @@ mkRuleSchedStmts inst_map full_dmap method_calls
       rl_rdys = [ (setIdBase m fsEmpty, unQualId (mkRdyId m))
                 | m <- method_calls
                 ]
+      wf_rdy_set = S.fromList wf_rdys
       rdy_calls = [ addScope inst (SFSMethodCall obj rdy [])
-                  | (obj,rdy) <- (nub rl_rdys) \\ wf_rdys
+                  | p@(obj,rdy) <- stableOrdNub rl_rdys
+                  , p `S.notMember` wf_rdy_set
                   ]
   in  -- in addition to the submodule instance hierarchy,
       -- we add the top module instance to all identifiers
