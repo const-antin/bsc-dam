@@ -45,22 +45,21 @@ getParProcessWorkers = do
         procs <- getNumProcessors
         return (min (max 1 procs) 32)
 
--- | Dynamically scale GHC RTS capabilities up to min(procs, 16) when entering
--- multi-threaded in-process passes (bsc -e), so single-threaded compilation
--- passes (MHS/NODEWORKER) run at -N1 with zero multi-capability GC barrier overhead.
+-- | Dynamically scale GHC RTS capabilities strictly ONE-WAY upward (1 -> min(procs, 16))
+-- when entering multi-threaded in-process passes (bsc -e). Never lowers capabilities
+-- (avoiding the GHC 9.6 Linux futex deadlock on downward setNumCapabilities) and
+-- leaves single-threaded passes (MHS/NODEWORKER) at -N1 with zero STW GC overhead.
 enableParCapabilities :: IO ()
 enableParCapabilities = do
-    mJobs <- lookupEnv "BSC_JOBS"
-    case mJobs >>= readMaybe of
-      Just 1 -> return ()
-      Just n | n > 1 -> do
-        procs <- getNumProcessors
-        setNumCapabilities (min n (max 1 procs))
-      _ -> do
-        caps <- getNumCapabilities
-        when (caps == 1) $ do
-          procs <- getNumProcessors
-          when (procs > 1) $ setNumCapabilities (min procs 16)
+    caps <- getNumCapabilities
+    when (caps == 1) $ do
+      mJobs <- lookupEnv "BSC_JOBS"
+      procs <- getNumProcessors
+      let maxProcs = max 1 procs
+          target = case mJobs >>= readMaybe of
+                     Just n | n >= 1 -> min n maxProcs
+                     _               -> min maxProcs 16
+      when (target > 1) $ setNumCapabilities target
 
 -- | Execute an IO action over a list in parallel using a bounded worker pool,
 -- preserving the exact input order and propagating the first exception cleanly.

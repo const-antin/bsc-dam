@@ -425,8 +425,6 @@ aSchedule :: ErrorHandle -> Flags ->
              String -> PathUrgencyPairs -> [PProp] -> APackage ->
              IO (Either AScheduleErrInfo (AScheduleInfo, APackage))
 aSchedule errh flags prefix urgency_pairs pps amod = do
-    let usePar = length (apkg_rules amod) >= 256
-    when usePar ParUtil.enableParCapabilities
     let f = aSchedule' errh flags prefix urgency_pairs pps amod
     (result, s) <- runStateT (runExceptT f) initSState
     let

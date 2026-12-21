@@ -133,7 +133,6 @@ preloadBinFiles errh flags maybePkgName binmap0 initIds = do
                                                         (verbose flags) binname (ifcPath flags)
                                 return (i, mres)) wave
             let found = [ (i, file, name) | (i, Just (file, name)) <- rawItems ]
-            when (length found >= 4) ParUtil.enableParCapabilities
             decoded <- ParUtil.parMapIO (\(i, file, name) -> do
                                            (bi_sig, bo_sig, ipkg, hash) <- readBinFile errh name file
                                            -- Force full decode & hash inside worker thread
