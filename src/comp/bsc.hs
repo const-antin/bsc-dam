@@ -146,7 +146,7 @@ import SimPackage(SimSystem(..))
 import SimPackageOpt(simPackageOpt)
 import SimMakeCBlocks(simMakeCBlocks)
 import SimCOpt(simCOpt)
-import SimBlocksToC(simBlocksToC)
+import SimBlocksToC(simBlocksToC, simCOptAndBlocksToC)
 import CCSyntax(renderCCFragment)
 import SystemCWrapper(checkSystemCIfc, wrapSystemC)
 import SimFileUtils(analyzeBluesimDependencies)
@@ -1378,27 +1378,33 @@ genModuleC errh flags dumpnames time0 toplevel abis =
        enableParCapabilities
        start flags DFsimPackageOpt
        sim_system_opt <- simPackageOpt errh flags sim_system
-       time <- dump errh flags time DFsimPackageOpt dumpnames sim_system_opt
+       time <- if hasDump flags DFsimPackageOpt
+               then dump errh flags time DFsimPackageOpt dumpnames sim_system_opt
+               else dumpStr errh flags time DFsimPackageOpt dumpnames ""
+
+       -- Extract lightweight metadata from sim_system_opt BEFORE simMakeCBlocks so
+       -- GC can reclaim all 82 SimPackages immediately after simMakeCBlocks!
+       let inst_map_opt = ssys_instmap sim_system_opt
+           ff_map       = ssys_ffuncmap sim_system_opt
+           def_clk_opt  = ssys_default_clk sim_system_opt
+           def_rst_opt  = ssys_default_rst sim_system_opt
+       when (genSysC flags) $
+            do bsMessage errh [(cmdPosition, MRestrictions "creating SystemC models" "the -systemc option")]
+               checkSystemCIfc errh flags sim_system_opt
+       sysc_files <- if (genSysC flags)
+                     then wrapSystemC flags sim_system_opt
+                     else return []
 
        -- convert SimPackages and SimSchedules to SimCCBlocks and SimCCScheds
        start flags DFsimMakeCBlocks
        let (simblocks, simCCscheds, clk_groups, gate_info, top_id) =
                 simMakeCBlocks flags sim_system_opt
-       let simBlockInfo = (simblocks, simCCscheds, clk_groups, gate_info)
-       time <- dump errh flags time DFsimMakeCBlocks dumpnames simBlockInfo
+       time <- if hasDump flags DFsimMakeCBlocks
+               then let simBlockInfo = (simblocks, simCCscheds, clk_groups, gate_info)
+                    in dump errh flags time DFsimMakeCBlocks dumpnames simBlockInfo
+               else dumpStr errh flags time DFsimMakeCBlocks dumpnames ""
 
-       -- optimize the SimCCBlocks and SimCCScheds
        noVcd <- fmap (== Just "1") (lookupEnv "BSC_NO_VCD")
-       start flags DFsimCOpt
-       let (simblocks_opt, simCCscheds_opt, clk_groups_opt, gate_info_opt) =
-               simCOpt noVcd flags
-                       (ssys_instmap sim_system_opt)
-                       (simblocks, simCCscheds, clk_groups, gate_info)
-       let simBlockInfo = (simblocks_opt, simCCscheds_opt, clk_groups_opt, gate_info_opt)
-       time <- dump errh flags time DFsimCOpt dumpnames simBlockInfo
-
-       -- get the map of ForeignFunctions
-       let ff_map = ssys_ffuncmap sim_system_opt
 
        blurb <- mkGenFileHeader flags
        logLock <- newMVar ()
@@ -1451,26 +1457,54 @@ genModuleC errh flags dumpnames time0 toplevel abis =
            writeFileC :: String -> String -> IO String
            writeFileC name file = writeFileCBuilder name (BB.stringUtf8 file)
 
-       -- convert SimCCBlocks and SimCCScheds to CCSyntax
-       start flags DFsimBlocksToC
-       let sb_map = M.fromList $ map (\sb -> (sb_id sb,sb))
-                                     (simblocks_opt ++ primBlocks)
-           creation_time = time
-
-       block_names <- simBlocksToC noVcd
-                                   flags
-                                   creation_time
-                                   top_id
-                                   (ssys_default_clk sim_system_opt)
-                                   (ssys_default_rst sim_system_opt)
-                                   sb_map
-                                   ff_map
-                                   reused
-                                   simblocks_opt
-                                   simCCscheds_opt
-                                   clk_groups_opt
-                                   gate_info_opt
-                                   writeFileCBuilder
+       -- When -dsimCOpt dump is not requested, fuse simCOpt + simBlocksToC per module
+       -- so each module's SimCCBlock AST is freed immediately after writing its .h/.cxx.
+       (time, block_names) <-
+         if hasDump flags DFsimCOpt
+           then do
+             start flags DFsimCOpt
+             let (simblocks_opt, simCCscheds_opt, clk_groups_opt, gate_info_opt) =
+                     simCOpt noVcd flags
+                             inst_map_opt
+                             (simblocks, simCCscheds, clk_groups, gate_info)
+             let simBlockInfo_opt = (simblocks_opt, simCCscheds_opt, clk_groups_opt, gate_info_opt)
+             time1 <- dump errh flags time DFsimCOpt dumpnames simBlockInfo_opt
+             start flags DFsimBlocksToC
+             let sb_map = M.fromList $ map (\sb -> (sb_id sb, sb))
+                                           (simblocks_opt ++ primBlocks)
+             bnames <- simBlocksToC noVcd
+                                    flags
+                                    time1
+                                    top_id
+                                    def_clk_opt
+                                    def_rst_opt
+                                    sb_map
+                                    ff_map
+                                    reused
+                                    simblocks_opt
+                                    simCCscheds_opt
+                                    clk_groups_opt
+                                    gate_info_opt
+                                    writeFileCBuilder
+             return (time1, bnames)
+           else do
+             start flags DFsimBlocksToC
+             bnames <- simCOptAndBlocksToC noVcd
+                                           flags
+                                           time
+                                           top_id
+                                           def_clk_opt
+                                           def_rst_opt
+                                           inst_map_opt
+                                           ff_map
+                                           reused
+                                           simblocks
+                                           simCCscheds
+                                           clk_groups
+                                           gate_info
+                                           writeFileCBuilder
+             return (time, bnames)
+       let creation_time = time
 
        -- generate a header with imported function declarations
        let import_header =
@@ -1485,14 +1519,8 @@ genModuleC errh flags dumpnames time0 toplevel abis =
 
        time <- dumpStr errh flags time DFsimBlocksToC dumpnames (unlines core_names)
 
-       -- if generation target is SystemC, generate the wrapper file too
+       -- if generation target is SystemC, dump & write the wrapper files
        start flags DFgenSystemC
-       when (genSysC flags) $
-            do bsMessage errh [(cmdPosition, MRestrictions "creating SystemC models" "the -systemc option")]
-               checkSystemCIfc errh flags sim_system_opt
-       sysc_files <- if (genSysC flags)
-                     then wrapSystemC flags sim_system_opt
-                     else return []
        time <- dump errh flags time DFgenSystemC dumpnames sysc_files
 
        sysc_names <- mapM (uncurry writeFileC) sysc_files

@@ -193,7 +193,13 @@ simMakeCBlocks flags sim_system =
                           in (full_p, m_name) : child_rec) avis
                   in (prefix, cur_name) : sub_entries
           in M.fromList (go "" pkg0)
-      local_inst_maps = M.fromList [ (getModuleName p, buildLocalInstMapFor p) | p <- pkgs ]
+      -- Only build recursive local instance maps for modules that actually have
+      -- modular segments or modular ticks (avoids walking all 140k+ instances of top_pkg).
+      mod_segs_map = ssys_mod_segments sim_system
+      local_inst_maps = M.fromList $ parMapNF (\p -> (getModuleName p, buildLocalInstMapFor p))
+          [ p | p <- pkgs
+          , let mn = getModuleName p
+          , M.member mn mod_segs_map || M.member mn mod_ticks_map ]
       mod_tick_edges :: M.Map (String, Int) (Bool, Bool)
       mod_tick_edges =
           M.fromList
@@ -1306,10 +1312,17 @@ mkScheduleStmts flags mod_segs mod_tick_edges par_safe_mods top_ifc top_vmeth_se
           then (stableOrdNub (parConcatMkStmt early_sched_order), [])
           else ([], stableOrdNub (parConcatMkStmt early_sched_order))
 
-      -- determine all ids used in the schedule
-      used_ids = S.fromList $ (concatMap defs_read
-                                         (pos_rule_stmts ++ neg_rule_stmts ++
-                                          after_posedge_stmts ++ after_negedge_stmts))
+      -- determine all ids used in the schedule (parallelized for large schedules)
+      all_sched_stmts = pos_rule_stmts ++ neg_rule_stmts ++
+                        after_posedge_stmts ++ after_negedge_stmts
+      used_ids =
+          let n = length all_sched_stmts
+          in if n < 1024
+             then S.fromList (concatMap defs_read all_sched_stmts)
+             else let chunkSz = max 256 ((n + 15) `div` 16)
+                      splitC [] = []
+                      splitC xs = let (h, t) = splitAt chunkSz xs in h : splitC t
+                  in S.unions (parMapNF (S.fromList . concatMap defs_read) (splitC all_sched_stmts))
       isUsedId i = (i `inlineIdFrom` top_blk_name) `S.member` used_ids
 
       -- build the enable-zeroing statements
