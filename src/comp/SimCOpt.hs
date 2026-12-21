@@ -88,6 +88,7 @@ getFnRefs is_sched fn = concatMap (helper (sf_name fn, is_sched)) (sf_body fn)
         helper fl (SFSOutputReset rstId e)    =
             -- the rstId doesn't exist as an entity in the SimCCBlock
             fl `readsIds` (aVars e)
+        helper fl (SFSParBatch stmts)         = concatMap (helper fl) stmts
 
 
 -- Single-pass definite-assignment analysis over a function body:
@@ -145,6 +146,7 @@ collectReadBeforeWrite cands stmts
       (assigned, checkReads assigned bad (aVars e))
     goStmt assigned bad (SFSOutputReset _ e) =
       (assigned, checkReads assigned bad (aVars e))
+    goStmt assigned bad (SFSParBatch ss) = goStmts assigned bad ss
 
 -- ---------------------
 -- Optimization that analyzes def usage and moves defs
@@ -270,12 +272,15 @@ moveDefsOntoStack noVcd flags instmodmap (blocks,scheds) =
               -- do not move defs/ports accessed across module boundaries by a
               -- parent's modular step_seg_* / step_reset_en functions
               notCrossBlock = S.notMember (sbid,aid) cross_block_defs
+              -- never move the persistent per-instance dirty-tile activity flag
+              notDirtyFlag = getIdBaseString aid /= "__bsc_dirty"
           in and [ sizeOkToMove
                  , exprOkToMove
                  , cfwfOkToMove
                  , portOkToMove
                  , syscOkToMove
                  , notCrossBlock
+                 , notDirtyFlag
                  ]
 
       -- determine which defs we want to move into each function:
@@ -429,7 +434,12 @@ dropTopInst a = let q = (dropWhile (/= '.')) (getIdQualString a)
 removeUnusedLocals :: SimCCFn -> SimCCFn
 removeUnusedLocals fn =
     let used_defs = S.fromList (concatMap defs_read (sf_body fn))
-        action_values = S.fromList [ aid | (SFSAssignAction _ aid _ _) <- sf_body fn ]
+        collectAV (SFSAssignAction _ aid _ _) = [aid]
+        collectAV (SFSCond _ ts fs) = concatMap collectAV ts ++ concatMap collectAV fs
+        collectAV (SFSResets ss)    = concatMap collectAV ss
+        collectAV (SFSParBatch ss)  = concatMap collectAV ss
+        collectAV _                 = []
+        action_values = S.fromList (concatMap collectAV (sf_body fn))
         keep_defs = (used_defs `S.union` action_values)
 
         local_defs = S.fromList [ aid | (SFSDef _ (_,aid) _) <- sf_body fn ]
@@ -449,7 +459,15 @@ removeUnusedLocals fn =
         -- keep everything else
         isUnusedDef _                    = False
 
-        body = [ stmt | stmt <- sf_body fn, not (isUnusedDef stmt) ]
+        filterStmts = concatMap go
+          where
+            go s | isUnusedDef s = []
+            go (SFSCond c ts fs) = [SFSCond c (filterStmts ts) (filterStmts fs)]
+            go (SFSResets ss)    = [SFSResets (filterStmts ss)]
+            go (SFSParBatch ss)  = [SFSParBatch (filterStmts ss)]
+            go s                 = [s]
+
+        body = filterStmts (sf_body fn)
     in fn { sf_body = body }
 
 -- ---------------------

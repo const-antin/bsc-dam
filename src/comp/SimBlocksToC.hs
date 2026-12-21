@@ -281,6 +281,8 @@ fnCallsForeignFn fn = (any makesForeignCall (sf_body fn))
           not (null (exprForeignCalls expr))
         makesForeignCall (SFSOutputReset _ expr) =
           not (null (exprForeignCalls expr))
+        makesForeignCall (SFSParBatch stmts)     =
+          any makesForeignCall stmts
 
 blockCallsForeignFn :: SimCCBlock -> Bool
 blockCallsForeignFn block =
@@ -763,10 +765,117 @@ convertSchedules noVcd flags creation_time top_id def_clk def_rst sb_map ff_map
         fname = "model_" ++ (modName top_blk)
         sched_h_name = mkHName Nothing "" (fname ++ "_sched")
         sched_includes = if anySplit then [cpp_include sched_h_name] else []
+        stmtHasParBatch (SFSParBatch _)    = True
+        stmtHasParBatch (SFSCond _ ts fs)  = any stmtHasParBatch ts || any stmtHasParBatch fs
+        stmtHasParBatch (SFSResets ss)     = any stmtHasParBatch ss
+        stmtHasParBatch _                  = False
+        anyHasParBatch = any (any stmtHasParBatch . sf_body) allSchedFns
+        parPoolFrags =
+          if not anyHasParBatch
+          then []
+          else [ stmt (var (unlines
+                   [ ""
+                   , "#if __cplusplus >= 201103L"
+                   , "#include <atomic>"
+                   , "#include <cstdlib>"
+                   , "#include <thread>"
+                   , "#include <vector>"
+                   , "static inline int __bsc_sim_pool_threads() {"
+                   , "  static int nt = -1;"
+                   , "  if (nt < 0) {"
+                   , "    const char *env = std::getenv(\"BSC_SIM_THREADS\");"
+                   , "    int v = (env && *env) ? std::atoi(env) : 1;"
+                   , "    if (v < 1) v = 1;"
+                   , "    if (v > 64) v = 64;"
+                   , "    nt = v;"
+                   , "  }"
+                   , "  return nt;"
+                   , "}"
+                   , "struct __BscSimPool {"
+                   , "  int nworkers;"
+                   , "  std::vector<std::thread> workers;"
+                   , "  std::atomic<unsigned long long> gen;"
+                   , "  std::atomic<int> next_idx;"
+                   , "  std::atomic<int> done_cnt;"
+                   , "  std::atomic<bool> stop;"
+                   , "  void (*cur_fn)(void *, int);"
+                   , "  void *cur_ctx;"
+                   , "  int count;"
+                   , "  int chunk;"
+                   , "  explicit __BscSimPool(int nt)"
+                   , "    : nworkers(nt > 1 ? nt - 1 : 0), gen(0), next_idx(0), done_cnt(0),"
+                   , "      stop(false), cur_fn(0), cur_ctx(0), count(0), chunk(1) {"
+                   , "    workers.reserve(nworkers);"
+                   , "    for (int w = 0; w < nworkers; ++w) {"
+                   , "      workers.emplace_back([this]() { worker_loop(); });"
+                   , "    }"
+                   , "  }"
+                   , "  ~__BscSimPool() {"
+                   , "    stop.store(true, std::memory_order_release);"
+                   , "    gen.fetch_add(1, std::memory_order_release);"
+                   , "    for (size_t i = 0; i < workers.size(); ++i) {"
+                   , "      if (workers[i].joinable()) workers[i].join();"
+                   , "    }"
+                   , "  }"
+                   , "  void run_work() {"
+                   , "    const int n = count;"
+                   , "    const int ch = chunk;"
+                   , "    void (*f)(void *, int) = cur_fn;"
+                   , "    void *c = cur_ctx;"
+                   , "    for (;;) {"
+                   , "      int s = next_idx.fetch_add(ch, std::memory_order_relaxed);"
+                   , "      if (s >= n) break;"
+                   , "      int e = s + ch;"
+                   , "      if (e > n) e = n;"
+                   , "      for (int i = s; i < e; ++i) f(c, i);"
+                   , "    }"
+                   , "  }"
+                   , "  void worker_loop() {"
+                   , "    unsigned long long my_gen = 0;"
+                   , "    for (;;) {"
+                   , "      int spins = 0;"
+                   , "      while (gen.load(std::memory_order_acquire) == my_gen) {"
+                   , "        if (++spins > 2048) { std::this_thread::yield(); spins = 0; }"
+                   , "      }"
+                   , "      my_gen = gen.load(std::memory_order_acquire);"
+                   , "      if (stop.load(std::memory_order_acquire)) return;"
+                   , "      run_work();"
+                   , "      done_cnt.fetch_add(1, std::memory_order_release);"
+                   , "    }"
+                   , "  }"
+                   , "  template <typename Fn>"
+                   , "  void dispatch(int n, Fn &fn) {"
+                   , "    if (nworkers <= 0 || n <= 1) {"
+                   , "      for (int i = 0; i < n; ++i) fn(i);"
+                   , "      return;"
+                   , "    }"
+                   , "    cur_fn = [](void *c, int i) { (*static_cast<Fn *>(c))(i); };"
+                   , "    cur_ctx = static_cast<void *>(&fn);"
+                   , "    count = n;"
+                   , "    int ch = n / ((nworkers + 1) * 4);"
+                   , "    chunk = ch > 1 ? ch : 1;"
+                   , "    next_idx.store(0, std::memory_order_relaxed);"
+                   , "    done_cnt.store(0, std::memory_order_relaxed);"
+                   , "    gen.fetch_add(1, std::memory_order_release);"
+                   , "    run_work();"
+                   , "    while (done_cnt.load(std::memory_order_acquire) < nworkers) {}"
+                   , "  }"
+                   , "};"
+                   , "template <typename Fn>"
+                   , "static inline void __bsc_sim_pool_run(int n, Fn &&fn) {"
+                   , "  static __BscSimPool pool(__bsc_sim_pool_threads());"
+                   , "  pool.dispatch(n, fn);"
+                   , "}"
+                   , "#else"
+                   , "static inline int __bsc_sim_pool_threads() { return 1; }"
+                   , "template <typename Fn>"
+                   , "static inline void __bsc_sim_pool_run(int n, Fn fn) { for (int i = 0; i < n; ++i) fn(i); }"
+                   , "#endif"
+                   ])) ]
 
     base_names <- mkCxxAndH flags sb_map fname uses_foreign False
                   ( ids
-                  , (model_includes ++ class_decl ++ new_fn_decl)
+                  , (model_includes ++ parPoolFrags ++ class_decl ++ new_fn_decl)
                   , (kernel_includes ++
                      sched_includes ++
                      meth_lits ++

@@ -15,6 +15,9 @@ module SimPackage(
                   SimModTick(..),
                   useModularSchedule,
                   useModularDebug,
+                  useDirtySkip,
+                  dirtyFlagId,
+                  dirtyFlagType,
                   mkModSegId,
                   parseModSegId,
                   isModSegId,
@@ -103,6 +106,18 @@ useModularDebug :: Bool
 useModularDebug = unsafePerformIO $ do
     mv <- lookupEnv "BSC_MODULAR_DEBUG"
     return (mv == Just "1" || mv == Just "true")
+
+{-# NOINLINE useDirtySkip #-}
+useDirtySkip :: Bool
+useDirtySkip = unsafePerformIO $ do
+    mv <- lookupEnv "BSC_DIRTY_SKIP"
+    return (mv /= Just "0" && mv /= Just "false")
+
+dirtyFlagId :: AId
+dirtyFlagId = setInternal (mk_homeless_id "__bsc_dirty")
+
+dirtyFlagType :: AType
+dirtyFlagType = ATBit 8
 
 modSegPrefix :: String
 modSegPrefix = "__BSC_MOD_SEG_"
