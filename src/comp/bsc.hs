@@ -3,8 +3,8 @@ module Main_bsc(main, hmain) where
 
 -- Haskell libs
 import Prelude
-import System.Environment(getArgs, getProgName)
-import System.Process(runInteractiveProcess, waitForProcess)
+import System.Environment(getArgs, getProgName, getExecutablePath, getEnvironment, lookupEnv)
+import System.Process(runInteractiveProcess, waitForProcess, proc, CreateProcess(..), readCreateProcessWithExitCode)
 import System.Process(system)
 import System.Exit(ExitCode(ExitFailure, ExitSuccess))
 import System.FilePath(takeDirectory)
@@ -24,7 +24,8 @@ import Numeric(showOct)
 import Control.Monad(when, unless, filterM, liftM, foldM)
 import Control.Monad.Except(runExceptT)
 import Control.Concurrent(forkIO)
-import Control.Concurrent.MVar(newEmptyMVar, newMVar, putMVar, takeMVar, withMVar)
+import Control.Concurrent.MVar(newEmptyMVar, newMVar, putMVar, takeMVar, readMVar, withMVar)
+import Control.Concurrent.QSem(newQSem, waitQSem, signalQSem)
 import qualified Control.Exception as CE
 import qualified Data.ByteString.Builder as BB
 import qualified Data.Map as M
@@ -148,6 +149,7 @@ import SystemCWrapper(checkSystemCIfc, wrapSystemC)
 import SimFileUtils(analyzeBluesimDependencies)
 import Verilog(VProgram(..), vGetMainModName, getVeriInsts)
 import Depend
+import ParUtil(getParWorkers)
 import Version(bscVersionStr, copyright, buildnum)
 import Classic(SyntaxMode(..), setSyntax)
 import ILift(iLift)
@@ -218,9 +220,22 @@ hmain args = do
             do { setFlags flags; doWarnings; showPreamble flags;
                  exitOK errh }
         DBlueSrc flags src ->
-            do { setFlags flags; doWarnings; showPreamble flags;
-                 main' errh flags src;
-                 exitOK errh }
+            do mDepFile <- lookupEnv "BSC_U_DEP_FILE"
+               case mDepFile of
+                 Just depFile ->
+                   do mVerb <- lookupEnv "BSC_U_DEP_VERB"
+                      let verb = mVerb == Just "1"
+                          flags_dep = flags { updCheck = False
+                                            , genName = []
+                                            , showCodeGen = verb
+                                            }
+                      setFlags flags_dep
+                      main' errh flags_dep depFile
+                      exitOK errh
+                 Nothing ->
+                   do { setFlags flags; doWarnings; showPreamble flags;
+                        main' errh flags src;
+                        exitOK errh }
         DVerLink flags top verSrcFiles abinFiles cSrcFiles ->
             do { setFlags flags; doWarnings; showPreamble flags;
                  vLink errh flags top verSrcFiles abinFiles cSrcFiles;
@@ -280,13 +295,67 @@ compile_with_deps errh flags name = do
     t <- getNow
     let dumpnames = (Just (baseName (dropSuf name)), Nothing, Nothing)
 
-    -- get the list of depended files which need recompiling (with parsed packages and warnings)
+    -- get the list of depended files which need recompiling (with DAG deps, parsed packages, and warnings)
     start flags DFdepend
-    pkgs <- chkDeps errh flags name
+    dagNodes <- chkDepsDAG errh flags name
+    let pkgs = [ (fn, pkg, ws) | (_, fn, _, pkg, ws) <- dagNodes ]
     _ <- dump errh flags t DFdepend dumpnames (map fst3 pkgs)
 
-    -- compile them
-    (ok, _, _) <- foldM comp (True, M.empty, M.empty) pkgs
+    -- compile them (in parallel across independent DAG packages via isolated worker processes
+    -- when multiple packages need recompiling and >1 worker is enabled; otherwise in-process)
+    workers <- getParWorkers
+    let (topNodes, depNodes) = partition (\(_, fn, _, _, _) -> fn == name) dagNodes
+    ok <- if workers <= 1 || null depNodes
+          then do
+            (res, _, _) <- foldM comp (True, M.empty, M.empty) pkgs
+            return res
+          else do
+            exePath <- getExecutablePath
+            rawArgs <- getArgs
+            baseEnv <- getEnvironment
+            let childArgs = "+RTS" : "-N1" : "-RTS" : rawArgs
+                filteredEnv = filter (\(k, _) -> k /= "BSC_U_DEP_FILE" && k /= "BSC_U_DEP_VERB") baseEnv
+                trySome :: IO a -> IO (Either CE.SomeException a)
+                trySome = CE.try
+            sem <- newQSem (min workers (length depNodes))
+            logLock <- newMVar ()
+            statusPairs <- mapM (\(pn, _, _, _, _) -> do mv <- newEmptyMVar; return (pn, mv)) depNodes
+            let statusMap = M.fromList statusPairs
+                runDepNode (pn, fn, deps, _, _) = do
+                  let myStatus = statusMap M.! pn
+                  depOks <- mapM (\d -> case M.lookup d statusMap of
+                                          Just mv -> readMVar mv
+                                          Nothing -> return True) deps
+                  if not (and depOks)
+                    then putMVar myStatus False
+                    else do
+                      res <- trySome $ CE.bracket_ (waitQSem sem) (signalQSem sem) $ do
+                        when verb $ withMVar logLock $ \_ -> putStrLnF ("compiling " ++ fn)
+                        let childEnv = ("BSC_U_DEP_FILE", fn)
+                                     : ("BSC_U_DEP_VERB", if verb then "1" else "0")
+                                     : filteredEnv
+                            cp = (proc exePath childArgs) { env = Just childEnv }
+                        (ec, outStr, errStr) <- readCreateProcessWithExitCode cp ""
+                        when (not (null outStr) || not (null errStr)) $
+                          withMVar logLock $ \_ -> do
+                            unless (null outStr) $ do putStr outStr; hFlush stdout
+                            unless (null errStr) $ do hPutStr stderr errStr; hFlush stderr
+                        return (ec == ExitSuccess)
+                      case res of
+                        Left e -> do
+                          withMVar logLock $ \_ -> do
+                            hPutStr stderr ("Error spawning bsc worker for " ++ fn ++ ": " ++ show e ++ "\n")
+                            hFlush stderr
+                          putMVar myStatus False
+                        Right okNode -> putMVar myStatus okNode
+            mapM_ (\node -> forkIO (runDepNode node)) depNodes
+            depsOk <- fmap and $ mapM (\(_, mv) -> readMVar mv) statusPairs
+            if not depsOk
+              then return False
+              else do
+                let topPkgs = [ (fn, pkg, ws) | (_, fn, _, pkg, ws) <- topNodes ]
+                (topOk, _, _) <- foldM comp (True, M.empty, M.empty) topPkgs
+                return topOk
 
     when (verb) $
       if ok then

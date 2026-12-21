@@ -1,5 +1,5 @@
 {-# LANGUAGE CPP #-}
-module Depend(chkDeps, parseFile, chkParse, doCPP, genDepend, genFileDepend,
+module Depend(chkDeps, chkDepsDAG, parseFile, chkParse, doCPP, genDepend, genFileDepend,
               outlaw_sv_kws_as_classic_ids) where
 
 import Data.Maybe(isJust)
@@ -14,6 +14,7 @@ import GHC.IO.Exception(IOErrorType(..))
 import Data.Time.Clock.POSIX(utcTimeToPOSIXSeconds)
 import qualified Control.Exception as CE
 import qualified Data.Map as DM
+import qualified Data.Set as DS
 
 import TmpNam(tmpNam, localTmpNam)
 import SCC(tsort)
@@ -83,6 +84,14 @@ getModificationTime' file =
 -- feature is no longer supported.)
 chkDeps :: ErrorHandle -> Flags -> String -> IO [(FilePath, CPackage, [WMsg])]
 chkDeps errh flags name = do
+    dag <- chkDepsDAG errh flags name
+    return [ (fn, pkg, warns) | (_, fn, _, pkg, warns) <- dag ]
+
+-- Like chkDeps, but also returns each package's Id and its direct in-DAG
+-- dependencies (restricted to packages that need recompiling), in topological
+-- order, so bsc -u can schedule independent packages in parallel.
+chkDepsDAG :: ErrorHandle -> Flags -> String -> IO [(Id, FilePath, [Id], CPackage, [WMsg])]
+chkDepsDAG errh flags name = do
         let gflags = [ mkId noPosition (mkFString s) | s <- genName flags ]
         (pkg, _, warns) <- parseFile errh flags False name
         pi <- getInfo errh flags gflags name pkg warns
@@ -107,8 +116,11 @@ chkDeps errh flags name = do
                 -- the pkginfos with "recompile" marked for any files whose
                 -- source is newer than any of its related files
                 pis'' <- chkUpd flags DM.empty [] pis'
-                -- extract the files to recompile with their parsed packages and warnings, in dependency order
-                return (reverse [ (fileName pi, pkg, warns) | pi@(PkgInfo { compileStatus = Recompile pkg warns }) <- pis'' ])
+                let recomp = reverse [ (pkgName pi, fileName pi, imports pi, pkg, warns)
+                                     | pi@(PkgInfo { compileStatus = Recompile pkg warns }) <- pis'' ]
+                    recompSet = DS.fromList [ pn | (pn, _, _, _, _) <- recomp ]
+                return [ (pn, fn, [ d | d <- imps, DS.member d recompSet ], pkg, warns)
+                       | (pn, fn, imps, pkg, warns) <- recomp ]
             Left [] -> internalError "Depend.chkDeps: tsort empty cycle"
 
 -- Get PkgInfo for a package name.  Try to open the corresponding file.
