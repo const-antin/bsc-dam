@@ -798,26 +798,25 @@ eNoNF e =
 step :: Id -> G ()
 step i = do s <- get
             let gsro = ro s
-            !c <- liftIO $ do
+            (!c, !hitWarn) <- liftIO $ do
               !c0 <- readIORef (stepNoRef gsro)
               writeIORef (stepNoRef gsro) $! (c0 + 1)
-              return c0
+              !w <- readIORef (nextWarnStepRef gsro)
+              return (c0, c0 == w)
             when doProfile $ do
               let prof = profilingMap s
               let pos_map = M.singleton (getPosition i) 1
               let prof' = M.insertWith (M.unionWith (+)) i pos_map prof
               put (s { profilingMap = prof' })
 
-            !w <- liftIO $ readIORef (nextWarnStepRef gsro)
-
-            when (c == w) $ do
+            when hitWarn $ do
               let check = checkMaxStep gsro
               let m = maxStep gsro
               -- can only hit the max step if we would issue a warning
               if (check && c == m) then
                 errG (getIdPosition i, ETooManySteps (pfpString i) (itos m))
                else do let w_i = stepWarnInterval gsro
-                       let !w' = w + w_i
+                       let !w' = c + w_i
                        when (badEvaluation s) $
                          errG (getIdPosition i, EStepsIntervalError (pfpString i) c w_i)
                        eWarning (getIdPosition i, WTooManySteps (pfpString i) c w' m)
@@ -2549,7 +2548,8 @@ addHeapUnev tag t e cell_name_orig = do
  let newcell = (HUnev { hc_hexpr = e, hc_name = cell_name })
  (p, r) <- addHeapCell tag newcell
  -- trace_hcell p e
- let poss = S.singleton $ getIExprPosition e
+ let !pos = getIExprPosition e
+     poss = S.singleton pos
  let result = mkIRefT t p poss r
  when doTraceHeap $ traceM ("addHeapUnev " ++ ppString cell_name ++ " [" ++
                             prPositionConcise (getPosition cell_name) ++ "] " ++

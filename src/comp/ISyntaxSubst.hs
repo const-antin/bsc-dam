@@ -619,8 +619,13 @@ subClosedType !tm0
 
 -- Monomorphic closed expr+type substitution with normalization (zero dictionaries,
 -- zero alpha-conversion checks because both exprMap and typeMap are closed).
+-- Specializes empty/single exprMap and common IConInfo variants to avoid Map
+-- lookups and closure allocations.
 subClosedExprType :: (IType -> Changed IType) -> M.Map Id (IExpr a) -> M.Map Id IType -> IExpr a -> Changed (IExpr a)
-subClosedExprType norm !em0 !tm0 = go em0 tm0
+subClosedExprType norm !em0 !tm0
+  | M.null em0       = subClosedTypeOnly norm tm0
+  | M.size em0 == 1  = let (ek, ev) = M.findMin em0 in subSingleClosedExprType norm ek ev tm0
+  | otherwise        = go em0 tm0
   where
     tSub !tm t =
       if M.null tm then Unchanged
@@ -652,8 +657,117 @@ subClosedExprType norm !em0 !tm0 = go em0 tm0
         then case subIconExpr (go em tm) ii of
                Unchanged   -> Unchanged
                Changed ii' -> Changed (ICon i ii')
-        else changed1 (ICon i) (etSubstIConInfo (tSub tm) (go em tm) ii)
+        else case ii of
+               ICDef {}   -> Unchanged
+               ICValue {} -> Unchanged
+               ICPrim {}  -> case tSub tm (iConType ii) of
+                               Unchanged  -> Unchanged
+                               Changed t' -> Changed (ICon i (ii { iConType = t' }))
+               ICSel {}   -> case tSub tm (iConType ii) of
+                               Unchanged  -> Unchanged
+                               Changed t' -> Changed (ICon i (ii { iConType = t' }))
+               ICTuple {} -> case tSub tm (iConType ii) of
+                               Unchanged  -> Unchanged
+                               Changed t' -> Changed (ICon i (ii { iConType = t' }))
+               ICCon {}   -> case tSub tm (iConType ii) of
+                               Unchanged  -> Unchanged
+                               Changed t' -> Changed (ICon i (ii { iConType = t' }))
+               ICInt {}   -> case tSub tm (iConType ii) of
+                               Unchanged  -> Unchanged
+                               Changed t' -> Changed (ICon i (ii { iConType = t' }))
+               _          -> changed1 (ICon i) (etSubstIConInfo (tSub tm) (go em tm) ii)
     go _ _ (IRefT _ _ _ _) = Unchanged
+
+-- Specialized closed type-only substitution (exprMap is empty: zero expr lookups!)
+subClosedTypeOnly :: (IType -> Changed IType) -> M.Map Id IType -> IExpr a -> Changed (IExpr a)
+subClosedTypeOnly norm !tm0 = go tm0
+  where
+    tSub !tm t =
+      case subClosedType tm t of
+        Unchanged  -> Unchanged
+        Changed t' -> Changed (changedOrId norm t')
+
+    go _ (IVar _) = Unchanged
+    go !tm (IAps f ts es) =
+      changed3 IAps f ts es (go tm f) (mapChanged (tSub tm) ts) (mapChanged (go tm) es)
+    go !tm (ILam i t body) =
+      changed2 (ILam i) t body (tSub tm t) (go tm body)
+    go !tm (ILAM i ki body) =
+      let tm' = if M.member i tm then M.delete i tm else tm
+      in if M.null tm'
+           then Unchanged
+           else case go tm' body of
+                  Unchanged -> Unchanged
+                  Changed b -> Changed (ILAM i ki b)
+    go !tm (ICon i ii) =
+      case ii of
+        ICDef {}   -> Unchanged
+        ICValue {} -> Unchanged
+        ICPrim {}  -> case tSub tm (iConType ii) of
+                        Unchanged  -> Unchanged
+                        Changed t' -> Changed (ICon i (ii { iConType = t' }))
+        ICSel {}   -> case tSub tm (iConType ii) of
+                        Unchanged  -> Unchanged
+                        Changed t' -> Changed (ICon i (ii { iConType = t' }))
+        ICTuple {} -> case tSub tm (iConType ii) of
+                        Unchanged  -> Unchanged
+                        Changed t' -> Changed (ICon i (ii { iConType = t' }))
+        ICCon {}   -> case tSub tm (iConType ii) of
+                        Unchanged  -> Unchanged
+                        Changed t' -> Changed (ICon i (ii { iConType = t' }))
+        ICInt {}   -> case tSub tm (iConType ii) of
+                        Unchanged  -> Unchanged
+                        Changed t' -> Changed (ICon i (ii { iConType = t' }))
+        _          -> changed1 (ICon i) (etSubstIConInfo (tSub tm) (go tm) ii)
+    go _ (IRefT _ _ _ _) = Unchanged
+
+-- Specialized closed single-expr + type substitution (direct Id compare, zero Map lookup!)
+subSingleClosedExprType :: (IType -> Changed IType) -> Id -> IExpr a -> M.Map Id IType -> IExpr a -> Changed (IExpr a)
+subSingleClosedExprType norm !ek ev !tm0 = go tm0
+  where
+    tSub !tm t =
+      case subClosedType tm t of
+        Unchanged  -> Unchanged
+        Changed t' -> Changed (changedOrId norm t')
+
+    go _ (IVar i)
+      | i == ek   = Changed ev
+      | otherwise = Unchanged
+    go !tm (IAps f ts es) =
+      changed3 IAps f ts es (go tm f) (mapChanged (tSub tm) ts) (mapChanged (go tm) es)
+    go !tm (ILam i t body)
+      | i == ek   = changed2 (ILam i) t body (tSub tm t) (subClosedTypeOnly norm tm body)
+      | otherwise = changed2 (ILam i) t body (tSub tm t) (go tm body)
+    go !tm (ILAM i ki body) =
+      let tm' = if M.member i tm then M.delete i tm else tm
+      in if M.null tm'
+           then case subSingleClosedExpr ek ev body of
+                  Unchanged -> Unchanged
+                  Changed b -> Changed (ILAM i ki b)
+           else case go tm' body of
+                  Unchanged -> Unchanged
+                  Changed b -> Changed (ILAM i ki b)
+    go !tm (ICon i ii) =
+      case ii of
+        ICDef {}   -> Unchanged
+        ICValue {} -> Unchanged
+        ICPrim {}  -> case tSub tm (iConType ii) of
+                        Unchanged  -> Unchanged
+                        Changed t' -> Changed (ICon i (ii { iConType = t' }))
+        ICSel {}   -> case tSub tm (iConType ii) of
+                        Unchanged  -> Unchanged
+                        Changed t' -> Changed (ICon i (ii { iConType = t' }))
+        ICTuple {} -> case tSub tm (iConType ii) of
+                        Unchanged  -> Unchanged
+                        Changed t' -> Changed (ICon i (ii { iConType = t' }))
+        ICCon {}   -> case tSub tm (iConType ii) of
+                        Unchanged  -> Unchanged
+                        Changed t' -> Changed (ICon i (ii { iConType = t' }))
+        ICInt {}   -> case tSub tm (iConType ii) of
+                        Unchanged  -> Unchanged
+                        Changed t' -> Changed (ICon i (ii { iConType = t' }))
+        _          -> changed1 (ICon i) (etSubstIConInfo (tSub tm) (go tm) ii)
+    go _ (IRefT _ _ _ _) = Unchanged
 
 {-# INLINE mapChanged #-}
 mapChanged :: (a -> Changed a) -> [a] -> Changed [a]
