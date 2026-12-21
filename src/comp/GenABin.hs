@@ -1,7 +1,7 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# OPTIONS_GHC -Werror -fwarn-incomplete-patterns #-}
-module GenABin(genABinFile, readABinFile) where
+module GenABin(genABinFile, readABinFile, readABinFileSim) where
 
 import Error(internalError, ErrMsg(..), ErrorHandle, bsError, bsErrorUnsafe)
 import Position
@@ -62,6 +62,80 @@ readABinFile errh nm s =
        then (decode (B.drop hlen s), "")
        --then (decodeWithHash (B.drop hlen s))
        else bsErrorUnsafe errh [(noPosition, EBinFileVerMismatch nm)]
+
+-- Fast Bluesim-targeted .ba decoder: streams past schedule-only fields
+-- (warnings, method/rule use maps, RAT, sched_order, RuleRelationDB dset and
+-- non-FFunc/non-method-pair entries) without building giant intermediate
+-- lists/Maps in the heap while remaining 100% compatible with the .ba format.
+readABinFileSim :: ErrorHandle -> String -> B.ByteString -> (ABin, String)
+readABinFileSim errh nm s =
+    let hlen = B.length headerBS
+    in if B.take hlen s == headerBS
+       then (decodeWith readABinSim (B.drop hlen s), "")
+       else bsErrorUnsafe errh [(noPosition, EBinFileVerMismatch nm)]
+
+readABinSim :: In ABin
+readABinSim = do
+    tag <- getI
+    version <- fromBin
+    case tag of
+      0 -> do src_name <- fromBin
+              foreign_func <- fromBin
+              return (ABinForeignFunc (ABinForeignFuncInfo src_name foreign_func) version)
+      1 -> do path <- fromBin
+              srcName <- fromBin
+              apkg <- fromBin
+              let meth_set = S.fromList (map aif_name (apkg_interface apkg))
+              asched <- readAScheduleInfoSim meth_set
+              pps <- fromBin
+              oqt <- fromBin
+              mi <- skipList
+              pathinfo <- fromBin
+              flags <- fromBin
+              vprog <- fromBin
+              return (ABinMod (ABinModInfo path srcName apkg asched pps oqt mi pathinfo flags vprog) version)
+      2 -> do path <- fromBin
+              srcName <- fromBin
+              apkg <- fromBin
+              aschederr <- fromBin
+              pps <- fromBin
+              oqt <- fromBin
+              flags <- fromBin
+              return (ABinModSchedErr (ABinModSchedErrInfo path srcName apkg aschederr pps oqt flags) version)
+      n -> internalError ("GenABin.readABinSim: tag = " ++ show n)
+
+readAScheduleInfoSim :: S.Set AId -> In AScheduleInfo
+readAScheduleInfoSim meth_set = do
+    ws     <- skipList
+    mumap  <- skipMap
+    rumap  <- skipMap
+    rat    <- skipMap
+    erdb   <- fromBin
+    sorder <- skipList
+    sch    <- fromBin
+    sgraph <- fromBin
+    rrdb   <- readRuleRelationDBSim meth_set
+    vsi    <- fromBin
+    return (AScheduleInfo ws mumap rumap rat erdb sorder sch sgraph rrdb vsi)
+
+readRuleRelationDBSim :: S.Set AId -> In RuleRelationDB
+readRuleRelationDBSim meth_set = do
+    _ <- (skipList :: In [(AId, AId)])
+    cmap <- readFilteredRRMap []
+    return (RuleRelationDB S.empty cmap)
+  where
+    isFFunc (RuleRelationInfo Nothing Nothing Nothing Nothing Nothing (Just CFFuncArbitraryChoice)) = True
+    isFFunc _ = False
+    readFilteredRRMap acc = do
+      i <- getI
+      case i of
+        0 -> return $! M.fromList acc
+        1 -> do k@(i1, i2) <- fromBin
+                rri <- fromBin
+                if isFFunc rri || (i1 `S.member` meth_set && i2 `S.member` meth_set)
+                  then readFilteredRRMap ((k, rri) : acc)
+                  else readFilteredRRMap acc
+        n -> internalError $ "GenABin.readRuleRelationDBSim: " ++ show n
 
 -- ----------
 -- Bin ABin

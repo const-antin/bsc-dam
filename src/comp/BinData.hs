@@ -4,11 +4,13 @@
 {-# LANGUAGE ScopedTypeVariables, BangPatterns #-}
 {-# OPTIONS_GHC -Werror -fwarn-incomplete-patterns #-}
 module BinData ( Byte
+               , In
                , putBs, putB, putI
-               , getN, getB, getI -- , getBytesRead
+               , getN, getB, getI, getPos
+               , skipList, skipMap
                , Bin(..)
                , section
-               , encode, encodeToHandle, decode, decodeWithHash
+               , encode, encodeToHandle, decode, decodeWith, decodeWithHash
                ) where
 
 {- Routines for converting structures to/from byte strings.
@@ -369,6 +371,10 @@ getI :: In Int
 getI = In $ \br -> do
   !b <- unIn getB br
   return (fromIntegral b)
+
+{-# INLINE getPos #-}
+getPos :: In Int
+getPos = In $ \br -> peek (brPos br)
 
 -- ------------------------------------------------------------------
 -- The Shared typeclass simplifies the process of creating shared
@@ -1171,7 +1177,7 @@ instance Bin VModInfo where
     readBytes = do { name <- fromBin; clk <- fromBin; rst <- fromBin;
                      args <- fromBin; meths <- fromBin; sch <- fromBin;
                      p <- fromBin;
-                     return (mkVModInfo name clk rst args meths sch p); }
+                     return (mkVModInfoUnchecked name clk rst args meths sch p); }
 
 instance Bin VFieldInfo where
     writeBytes (Method a b c d e f g) =
@@ -1526,10 +1532,38 @@ runIn (In f) bs do_hash = unsafePerformIO $ do
       return (x, off, hstr)
 
 decode :: (Bin a) => BS.ByteString -> a
-decode s = let (x, off, _) = runIn fromBin s False
-           in if off == BS.length s
-              then x
-              else internalError "BinData.decode: unused trailing bytes"
+decode = decodeWith fromBin
+
+decodeWith :: In a -> BS.ByteString -> a
+decodeWith reader s = let (x, off, _) = runIn reader s False
+                      in if off == BS.length s
+                         then x
+                         else internalError "BinData.decode: unused trailing bytes"
+
+-- Stream-skip a serialized list without allocating cons cells or retaining heap
+skipList :: forall a. (Bin a) => In [a]
+skipList = go >> return []
+  where
+    go = do
+      i <- getI
+      case i of
+        0 -> return ()
+        1 -> do _ <- (fromBin :: In a)
+                go
+        n -> internalError $ "BinData.skipList: " ++ show n
+
+-- Stream-skip a serialized Map without building a list or Map in heap
+skipMap :: forall k v. (Bin k, Bin v) => In (M.Map k v)
+skipMap = go >> return M.empty
+  where
+    go = do
+      i <- getI
+      case i of
+        0 -> return ()
+        1 -> do _ <- (fromBin :: In k)
+                _ <- (fromBin :: In v)
+                go
+        n -> internalError $ "BinData.skipMap: " ++ show n
 
 decodeWithHash :: (Bin a) => BS.ByteString -> (a,String)
 decodeWithHash s = let (x, off, hstr) = runIn fromBin s True

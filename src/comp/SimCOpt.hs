@@ -120,6 +120,11 @@ moveDefsOntoStack flags instmodmap (blocks,scheds) =
                     Just next_sbid -> go next_sbid segs
                     Nothing        -> Nothing
 
+      -- Sort blocks largest-first for balanced parallel work distribution
+      blockWeight b = length (sb_publicDefs b) + length (sb_privateDefs b) +
+                      sum [ length (sf_body fn) | (_, fns) <- sb_rules b, (_, fn) <- fns ]
+      sorted_blocks = sortOn (negate . blockWeight) blocks
+
       -- find all defs used in the blocks in parallel (both local and cross-block via modular step_seg_*)
       per_block_refs = parMapNF (\b ->
           let classify (aid, dr) =
@@ -133,7 +138,7 @@ moveDefsOntoStack flags instmodmap (blocks,scheds) =
               (loc_refs, x_refs) = partitionEithers [ classify ref | ref <- concatMap (getFnRefs False) fns ]
               loc_map = M.fromListWith combine_refs loc_refs
               x_map   = M.fromListWith combine_refs x_refs
-          in (loc_map, x_map)) blocks
+          in (loc_map, x_map)) sorted_blocks
       block_defs = M.unionsWith combine_refs
                      (map fst per_block_refs ++ map snd per_block_refs)
       cross_block_defs = S.unions (map (M.keysSet . snd) per_block_refs)

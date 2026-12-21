@@ -29,7 +29,7 @@ import ASyntaxUtil(getForeignCallNames)
 import VModInfo(vName, getVNameString)
 import ForeignFunctions(ForeignFunction(..), ForeignFuncMap)
 import ABin
-import GenABin(readABinFile)
+import GenABin(readABinFile, readABinFileSim)
 
 import qualified Data.Map as M
 
@@ -504,7 +504,9 @@ readAndCheckABinPathCatch errh be_verbose path backend mod_name errmsg = do
 decodeABin :: ErrorHandle -> Maybe Backend -> String -> BS.ByteString ->
               Either [EMsg] ABin
 decodeABin errh backend filename contents =
-    let (abi, _) = readABinFile errh filename contents
+    let (abi, _) = if backend == Just Bluesim
+                   then readABinFileSim errh filename contents
+                   else readABinFile errh filename contents
     in
       -- XXX do something to check the sig?
       -- XXX check that each module has the signature of the others?

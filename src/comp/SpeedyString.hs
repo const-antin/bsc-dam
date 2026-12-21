@@ -4,7 +4,10 @@ module SpeedyString(SString, toString, fromString, (++), concat, filter) where
 
 import Prelude hiding((++), concat, filter)
 import qualified Prelude((++), filter)
-import Data.IORef(IORef, newIORef, readIORef, atomicModifyIORef')
+import Control.Concurrent.MVar(MVar, newMVar, modifyMVar)
+import Data.Array(Array, listArray, (!))
+import Data.Bits((.&.), (.|.), shiftL, shiftR)
+import Data.IORef(IORef, newIORef, readIORef, writeIORef)
 import System.IO.Unsafe(unsafePerformIO)
 import qualified Data.IntMap.Strict as M
 -- import qualified NotSoSpeedyString
@@ -28,25 +31,33 @@ instance Show SString where
 -- public
 
 toString :: SString -> String
-toString (SString id) = unsafePerformIO $ do
-    SSTable _ sm _ <- readIORef ssTable
-    return $ M.findWithDefault err id sm
+toString (SString sid) = unsafePerformIO $ do
+    let !shIdx = sid .&. shardMask
+        !locId = sid `shiftR` shardBits
+        Shard r _ = ssShards ! shIdx
+    ShardTable _ sm _ <- readIORef r
+    return $ M.findWithDefault err locId sm
 
 fromString :: String -> SString
 fromString s = unsafePerformIO $ do
     let !h = hashStr s
-    SSTable _ _ ssm <- readIORef ssTable
+        !shIdx = h .&. shardMask
+        Shard r mv = ssShards ! shIdx
+    ShardTable _ _ ssm <- readIORef r
     case M.lookup h ssm >>= lookup s of
       Just ss -> return ss
-      Nothing -> atomicModifyIORef' ssTable $ \t@(SSTable nxt sm ssm') ->
+      Nothing -> modifyMVar mv $ \t@(ShardTable nxt sm ssm') ->
         case M.lookup h ssm' >>= lookup s of
-          Just ss -> (t, ss)
-          Nothing ->
-            let !ss    = SString nxt
+          Just ss -> return (t, ss)
+          Nothing -> do
+            let !sid   = (nxt `shiftL` shardBits) .|. shIdx
+                !ss    = SString sid
                 !nxt'  = nxt + 1
                 !sm'   = M.insert nxt s sm
                 !ssm'' = M.insertWith (Prelude.++) h [(s, ss)] ssm'
-            in (SSTable nxt' sm' ssm'', ss)
+                !t'    = ShardTable nxt' sm' ssm''
+            writeIORef r t'
+            return (t', ss)
 
 (++) :: SString -> SString -> SString
 s ++ s' = fromString $ (toString s) Prelude.++ (toString s')
@@ -62,13 +73,25 @@ filter pred s = fromString $ Prelude.filter pred (toString s)
 err :: a
 err = internalError "SpeedyString: inconsistent representation"
 
--- internal representation (single atomic table for thread-safe interning)
+-- internal representation (64-way sharded table for lock-free reads and low-contention parallel interning)
 
-data SSTable = SSTable !Int !(M.IntMap String) !(M.IntMap [(String, SString)])
+shardBits, numShards, shardMask :: Int
+shardBits = 6
+numShards = 64
+shardMask = 63
 
-{-# NOINLINE ssTable #-}
-ssTable :: IORef SSTable
-ssTable = unsafePerformIO $ newIORef (SSTable 0 M.empty M.empty)
+data ShardTable = ShardTable !Int !(M.IntMap String) !(M.IntMap [(String, SString)])
+data Shard = Shard !(IORef ShardTable) !(MVar ShardTable)
+
+{-# NOINLINE ssShards #-}
+ssShards :: Array Int Shard
+ssShards = unsafePerformIO $ do
+    shs <- mapM (\_ -> do
+             let !emptyTbl = ShardTable 0 M.empty M.empty
+             r <- newIORef emptyTbl
+             m <- newMVar emptyTbl
+             return (Shard r m)) [0 .. numShards - 1]
+    return (listArray (0, numShards - 1) shs)
 
 -- string hash function, stolen from FString
 
