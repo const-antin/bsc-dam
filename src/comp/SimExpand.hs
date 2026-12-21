@@ -370,12 +370,15 @@ simExpandSchedOpt use_modular abis0 hiermap instmap topmod = do
                 di = headOrErr "simExpandSched"
                                (M.elems (csi_domain_info_map csi))
                 early_rules = di_clock_crossing_rules di
+                early_set = S.fromList early_rules
                 before_early_rules =
-                    concat [ filter (\x -> (getSchedNodeId x) /= r) ns
-                           | (n,ns) <- sched_graph
-                           , let r = getSchedNodeId n
-                           , r `elem` early_rules
-                           ]
+                    if S.null early_set
+                    then []
+                    else concat [ filter (\x -> (getSchedNodeId x) /= r) ns
+                                | (n,ns) <- sched_graph
+                                , let r = getSchedNodeId n
+                                , r `S.member` early_set
+                                ]
             in if (null before_early_rules)
                then SimSchedule { ss_clock = aclk
                                 , ss_posedge = True
@@ -427,7 +430,7 @@ flattenCombSchedGraph csi =
       getNode i  = M.findWithDefault (internalError "flattenCombSchedGraph.getNode")
                                      i
                                      intToNodes
-      sched_graph_int = M.toList $ M.mapKeys getInt $ M.map (map getInt) sched_map
+      sched_graph_int = [ (getInt k, map getInt vs) | (k, vs) <- sched_graph ]
 
       -- whether the ordering of two nodes is only because of
       -- foreign func uses (and therefore the edge can be dropped)
