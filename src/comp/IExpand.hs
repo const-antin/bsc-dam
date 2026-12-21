@@ -69,7 +69,7 @@ import VModInfo
 import Pragma
 import Changed(changedOrId)
 import ISyntax
-import ISyntaxSubst(eSubst, eSubstBatch, tSubstBatch)
+import ISyntaxSubst(eSubst, eSubstBatch, eSubstClosedBatch, tSubstBatch)
 import IConv(iConvT, iConvExpr)
 import ISyntaxUtil
 import IExpandUtils
@@ -1337,6 +1337,73 @@ methodResetName i ws = do
 
 -----------------------------------------------------------------------------
 
+-- Apply deferred module-bind substitutions to a single sub-expression.
+applyModEnv :: M.Map Id HExpr -> HExpr -> G HExpr
+applyModEnv env e
+  | M.null env = return e
+  | otherwise  = do
+      norm <- getTypeNormalizerC
+      return $ eSubstClosedBatch norm env M.empty e
+
+-- Fast path for chains of PrimModuleBind and interleaved lets: accumulate
+-- bindings in env instead of running eSubstBatch over the entire remaining
+-- continuation on every bind (turns O(N^2) GenWrap/do-block elab into O(N)).
+iExpandModuleEnv :: Bool -> (HClock, HReset) ->
+                    IStateLoc -> HPred -> M.Map Id HExpr -> HExpr -> G PExpr
+iExpandModuleEnv isMFix curClkRstn ns p env (IAps (ICon _ (ICPrim { primOp = PrimModuleBind })) [t1, t2] [e1, e2]) =
+    expandModuleBind isMFix curClkRstn ns p env t1 t2 e1 e2
+iExpandModuleEnv isMFix curClkRstn ns p env (IAps (ILam i t body) [] [rhs]) = do
+    rhs_sub <- applyModEnv env rhs
+    a' <- toHeap "mod-let" t rhs_sub (Just i)
+    iExpandModuleEnv isMFix curClkRstn ns p (M.insert i a' env) body
+iExpandModuleEnv isMFix curClkRstn ns p env e = do
+    e_sub <- applyModEnv env e
+    iExpandModule isMFix curClkRstn ns p e_sub
+
+expandModuleBind :: Bool -> (HClock, HReset) ->
+                    IStateLoc -> HPred -> M.Map Id HExpr ->
+                    IType -> IType -> HExpr -> HExpr -> G PExpr
+expandModuleBind isMFix curClkRstn ns p env t1 t2 e1 e2 = do
+    when doDebug $ traceM "handlePrim: PrimModuleBind"
+    e1_sub <- applyModEnv env e1
+    e1u <- shallowUnheap e1_sub
+    e2u <- shallowUnheap e2
+    -- A little hack to try and figure out a good name for a
+    -- lambda-bound state component
+    (ns', do_msg) <-
+        case (e2u) of
+          (ILam i t _) -> do
+              new_ns <- newIStateLoc i i t ns
+              -- In some cases, "setStateName" will replace this value,
+              -- so don't print a progress message yet
+              case (e1u) of
+                (IAps (ICon f (ICDef {})) _ _)
+                    | f == (idSetStateNameAt noPosition)
+                    -> return (new_ns, False)
+                (IAps (ICon f1 (ICDef {})) _
+                      (_:(IAps (ICon f2 (ICDef {})) _ _):_))
+                    | (f1 == (idForceIsModuleAt noPosition)) &&
+                      (f2 == (idSetStateNameAt noPosition))
+                    -> return (new_ns, False)
+                _ -> return (new_ns, True)
+          _ -> return (ns, False)
+    when do_msg $ do
+        showModProgress ns' "Elaborating module"
+        pushModuleSchedNameScope ns' t1
+    when doDebug $ traceM ("bind\n" ++ ppReadable e2u)
+    when doDebug $ traceM ("bind " ++ ppReadable e1_sub)
+    P p1 e1' <- iExpandModule isMFix curClkRstn ns' p e1_sub
+    when do_msg $ do
+        showModProgress ns' "Finished module"
+        popModuleSchedNameScope
+    case e2u of
+      (ILam i t body) -> do
+          a' <- toHeap "apply" t e1' (Just i)
+          iExpandModuleEnv isMFix curClkRstn ns p1 (M.insert i a' env) body
+      _ -> do
+          e2_sub <- applyModEnv env e2
+          iExpandModule isMFix curClkRstn ns p1 (IAps e2_sub [] [e1'])
+
 -- "run" the module monad, collecting rules, interfaces, and state
 iExpandModule :: Bool -> (HClock, HReset) ->
                  IStateLoc -> HPred -> HExpr -> G PExpr
@@ -1383,42 +1450,8 @@ handlePrim isMFix curClkRstn ns p eee@(IAps prim@(ICon _ (ICPrim _ PrimStateAttr
          iExpandModule isMFix curClkRstn ns p em
      _ -> nfError "PrimStateAttrib" e'
 
-handlePrim isMFix curClkRstn ns p ea@(IAps (ICon _ (ICPrim { primOp = PrimModuleBind })) [t1, t2] [e1, e2]) = do
-        -- expand monadic binding x <- e1; e2
-        when doDebug $ traceM "handlePrim: PrimModuleBind"
-
-        e1u <- shallowUnheap e1
-        e2u <- shallowUnheap e2
-        -- A little hack to try and figure out a good name for a
-        -- lambda-bound state component
-        (ns', do_msg) <-
-            case (e2u) of
-              (ILam i t _) -> do
-                  new_ns <- newIStateLoc i i t ns
-                  -- In some cases, "setStateName" will replace this value,
-                  -- so don't print a progress message yet
-                  case (e1u) of
-                    (IAps (ICon f (ICDef {})) _ _)
-                        | f == (idSetStateNameAt noPosition)
-                        -> return (new_ns, False)
-                    (IAps (ICon f1 (ICDef {})) _
-                          (_:(IAps (ICon f2 (ICDef {})) _ _):_))
-                        | (f1 == (idForceIsModuleAt noPosition)) &&
-                          (f2 == (idSetStateNameAt noPosition))
-                        -> return (new_ns, False)
-                    _ -> return (new_ns, True)
-              _ -> return (ns, False)
-        when do_msg $ do
-            showModProgress ns' "Elaborating module"
-            pushModuleSchedNameScope ns' t1
-        when doDebug $ traceM ("bind\n" ++ ppReadable e2u)
-        when doDebug $ traceM ("bind " ++ ppReadable e1)
-        when doDebug $ traceM ("bind " ++ ppReadable ea)
-        P p1 e1' <- iExpandModule isMFix curClkRstn ns' p e1
-        when do_msg $ do
-            showModProgress ns' "Finished module"
-            popModuleSchedNameScope
-        iExpandModule isMFix curClkRstn ns p1 (IAps e2 [] [e1'])
+handlePrim isMFix curClkRstn ns p ea@(IAps (ICon _ (ICPrim { primOp = PrimModuleBind })) [t1, t2] [e1, e2]) =
+    expandModuleBind isMFix curClkRstn ns p M.empty t1 t2 e1 e2
 
 handlePrim isMFix curClkRstn ns p ea@(IAps (ICon _ (ICPrim { primOp = PrimModuleReturn })) _ [e]) = do
         when doDebug $ traceM "handlePrim: PrimModuleReturn"
@@ -3070,16 +3103,31 @@ evalApAccum tag exprCtx typeCtx (ILam i t body) (E a : as) = do
 evalApAccum tag exprCtx typeCtx e@(ILAM i k body) (T t : as) =
   evalApAccum "ILAM-accum" exprCtx (M.insert i t typeCtx) body as
 
+-- Continue accumulating through nested let-bindings: IAps (ILam i t body) [] [rhs].
+-- In ISyntax, every `let x = rhs in body` (including thousands of typeclass
+-- dictionary bindings in GenWrap module wrappers) is represented as an immediate
+-- lambda application. Substituting only into `rhs` and extending `exprCtx`
+-- turns O(N^2) eager substitution over the remaining body into O(N).
+evalApAccum tag exprCtx typeCtx (IAps (ILam i t body) [] [rhs]) args = do
+  norm <- getTypeNormalizerC
+  let t'   = if M.null typeCtx
+             then t
+             else changedOrId norm (tSubstBatch typeCtx t)
+      rhs' = eSubstClosedBatch norm exprCtx typeCtx rhs
+  a' <- toHeap "let-accum" t' rhs' (Just i)
+  when doDebug $ traceM ("accum let arg=" ++ ppReadable (a', rhs'))
+  evalApAccum "ILet-accum" (M.insert i a' exprCtx) typeCtx body args
+
 -- Hit something else: apply accumulated substitutions if any, then continue
 evalApAccum tag exprCtx typeCtx e args = do
   when (doDebug || doTraceExpandBatchSubst) $
     traceM ("applying batched subst: " ++
              show (M.size exprCtx) ++ " exprs, " ++
              show (M.size typeCtx) ++ " types")
-  -- eSubstBatch will do no work if exprCtx and typeCtx are empty
-  -- (but in evalAppAccum, at least one of them won't be)
+  -- eSubstClosedBatch will do no work if exprCtx and typeCtx are empty
+  -- (but in evalApAccum, at least one of them won't be)
   norm <- getTypeNormalizerC
-  let e' = eSubstBatch norm exprCtx typeCtx e
+  let e' = eSubstClosedBatch norm exprCtx typeCtx e
   -- evalAp will handle if substitution revealed more ILam/ILAM
   evalAp tag e' args
 

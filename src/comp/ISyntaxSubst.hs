@@ -26,6 +26,7 @@ module ISyntaxSubst(
         etSubst,
         tSubstBatch,
         eSubstBatch,
+        eSubstClosedBatch,
         -- Internal types (exposed for testing/debugging)
         SubstContext(..),
         SomeCtx(..),
@@ -454,6 +455,41 @@ eSubstBatch norm exprMap typeMap e
           (_, _) -> let fvx = S.unions $ M.elems $ M.map fVars exprMap
                         ftx = S.unions $ M.elems $ M.map fTVars typeMap
                     in eSubstWith (BatchExpr exprMap fvx) (BatchTypeNorm typeMap ftx norm) (fvx `S.union` ftx `S.union` aVars e) e
+
+-- Fast path for closed expression substitution maps (all values in exprMap
+-- came from IExpand's toHeap and have no free value vars). Avoids O(|exprMap|)
+-- fVars scans on every let-binding while still preserving full alpha-conversion
+-- safety for typeMap.
+{-# INLINE eSubstClosedBatch #-}
+eSubstClosedBatch :: forall a. (IType -> Changed IType) -> M.Map Id (IExpr a) -> M.Map Id IType -> IExpr a -> IExpr a
+eSubstClosedBatch norm exprMap typeMap e
+    | exprSize == 0 && typeSize == 0 = e
+    | Changed e' <- result = e'
+    | otherwise = e
+  where
+    exprSize = M.size exprMap
+    typeSize = M.size typeMap
+    result = case (exprSize, typeSize) of
+          (0, 1) -> let (i, t) = M.findMin typeMap
+                        ftx = fTVars t
+                    in eSubstWith (EmptyExpr :: EmptyExpr a) (SingleTypeNorm i t ftx norm) (ftx `S.union` aVars e) e
+          (0, _) -> let ftx = S.unions $ M.elems $ M.map fTVars typeMap
+                    in eSubstWith (EmptyExpr :: EmptyExpr a) (BatchTypeNorm typeMap ftx norm) (ftx `S.union` aVars e) e
+          (1, 0) -> let (i, x) = M.findMin exprMap
+                    in eSubstWith (SingleExpr i x S.empty) EmptyType S.empty e
+          (1, 1) -> let (ei, ex) = M.findMin exprMap
+                        (ti, tt) = M.findMin typeMap
+                        ftx = fTVars tt
+                    in eSubstWith (SingleExpr ei ex S.empty) (SingleTypeNorm ti tt ftx norm) (ftx `S.union` aVars e) e
+          (1, _) -> let (ei, ex) = M.findMin exprMap
+                        ftx = S.unions $ M.elems $ M.map fTVars typeMap
+                    in eSubstWith (SingleExpr ei ex S.empty) (BatchTypeNorm typeMap ftx norm) (ftx `S.union` aVars e) e
+          (_, 0) -> eSubstWith (BatchExpr exprMap S.empty) EmptyType S.empty e
+          (_, 1) -> let (ti, tt) = M.findMin typeMap
+                        ftx = fTVars tt
+                    in eSubstWith (BatchExpr exprMap S.empty) (SingleTypeNorm ti tt ftx norm) (ftx `S.union` aVars e) e
+          (_, _) -> let ftx = S.unions $ M.elems $ M.map fTVars typeMap
+                    in eSubstWith (BatchExpr exprMap S.empty) (BatchTypeNorm typeMap ftx norm) (ftx `S.union` aVars e) e
 
 {-# INLINE mapChanged #-}
 mapChanged :: (a -> Changed a) -> [a] -> Changed [a]
