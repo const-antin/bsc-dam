@@ -978,44 +978,32 @@ aPathsPreSched errh flags apkg = do
                                               aif_name =  m_id }) <- ifc ]
 
   pathgraph' <- addEdgesWithNodes pathgraph rdy_to_en_edges
-  let reachables = findReachables pathgraph' will_fire_nodes
 
-  -- pairs of PathNode
-  -- Extract reachable PNCanFire and PNTopMethodReady nodes in a single pass
-  -- over each rule's reachables list (O(sum |rs|) instead of O(R^2 * |rs|)).
-  let cf_order_map = M.fromList (zip rule_ids [(0::Int)..])
-      ifc_def_order_map = M.fromList (zip [ meth_id | (AIDef { aif_name = meth_id }) <- ifc ] [(0::Int)..])
+  -- Compute reachable PNCanFire and PNTopMethodReady targets for every
+  -- PNWillFire node in a single reverse-topological SCC pass (O(V + E))
+  -- instead of O(R * (V + E)) per-rule DFS with eager path allocation.
+  -- Paths are only constructed lazily on demand (for error/trace reporting).
+  let ifc_def_rdy_nodes =
+          [ PNTopMethodReady meth_id | (AIDef { aif_name = meth_id }) <- ifc ]
+      all_targets = can_fire_nodes ++ ifc_def_rdy_nodes
+  wf_targets <- findReachableTargetsIO pathgraph' will_fire_nodes all_targets
 
-      -- Keep first path seen per target node (matching Data.List.lookup semantics)
-      wf_cf_and_rdy =
-          [ (wf_rule_id, cfMap, rdyMap)
-          | (PNWillFire wf_rule_id, rs) <- zip will_fire_nodes reachables
-          , let (cfMap, rdyMap) = foldr collectTarget (M.empty, M.empty) rs
-          ]
-        where
-          collectTarget (PNCanFire cid, path) (cm, rm)
-            | M.member cid cf_order_map = (M.insert cid path cm, rm)
-          collectTarget (PNTopMethodReady mid, path) (cm, rm)
-            | M.member mid ifc_def_order_map = (cm, M.insert mid path rm)
-          collectTarget _ acc = acc
+  let lazyPath wfNode tgtNode =
+          case findPath pathgraph' wfNode tgtNode of
+            Just p  -> filterPNDefs p
+            Nothing -> []
 
       urgency_pairs =
           -- edges from WF to CF of rule (or action/actionvalue method)
-          [ (wf_rule_id, cf_rule_id, reverse (filterPNDefs path))
-          | (wf_rule_id, cfMap, _) <- wf_cf_and_rdy
-          , not (M.null cfMap)
-          , (_, (cf_rule_id, path)) <-
-              M.toAscList $ M.fromList [ (cf_order_map M.! cid, (cid, p))
-                                       | (cid, p) <- M.toList cfMap ]
+          [ (wf_rule_id, cf_rule_id, lazyPath wfNode tgtNode)
+          | (wfNode@(PNWillFire wf_rule_id), tgts) <- wf_targets
+          , tgtNode@(PNCanFire cf_rule_id) <- tgts
           ]
           ++
           -- edges from WF to RDY of value method
-          [ (wf_rule_id, meth_id, reverse (filterPNDefs path))
-          | (wf_rule_id, _, rdyMap) <- wf_cf_and_rdy
-          , not (M.null rdyMap)
-          , (_, (meth_id, path)) <-
-              M.toAscList $ M.fromList [ (ifc_def_order_map M.! mid, (mid, p))
-                                       | (mid, p) <- M.toList rdyMap ]
+          [ (wf_rule_id, meth_id, lazyPath wfNode tgtNode)
+          | (wfNode@(PNWillFire wf_rule_id), tgts) <- wf_targets
+          , tgtNode@(PNTopMethodReady meth_id) <- tgts
           ]
 
 
@@ -1134,15 +1122,13 @@ aPathsPostSched flags pps apkg pathGraphInfo (ASchedule scheds _) = do
   -- ====================
   -- Find paths from inputs to outputs
 
-  let reachables = findReachables pathgraph mod_inputs
+  -- Find paths from inputs to outputs in a single reverse-topological SCC pass
+  io_targets <- findReachableTargetsIO pathgraph mod_inputs mod_outputs
 
   -- pairs of PathNode
-  let pathpairs = [ (input, output) |
-                        -- we don't need to know the path
-                        (input, rs) <- zip mod_inputs reachables,
-                        let rset = S.fromList (map fst rs),
-                        output <- mod_outputs,
-                        S.member output rset ]
+  let pathpairs = [ (input, output)
+                  | (input, outputs) <- io_targets
+                  , output <- outputs ]
 
   -- --------------------
   -- Convert the path ids from PathNode to VName
@@ -1194,7 +1180,7 @@ aPathsPostSched flags pps apkg pathGraphInfo (ASchedule scheds _) = do
   when trace_apaths $ do
     traceM ("inputs: " ++ ppReadable mod_inputs)
     traceM ("outputs: " ++ ppReadable mod_outputs)
-    traceM ("reachables: " ++ ppReadable reachables)
+    traceM ("reachables: " ++ ppReadable io_targets)
     traceM ("paths: " ++ ppReadable pathpairs)
 
   -- ====================

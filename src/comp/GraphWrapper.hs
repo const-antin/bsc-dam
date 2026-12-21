@@ -4,6 +4,7 @@ module GraphWrapper (
                   graphNodes, graphEdges, graphNeighbors,
                   findCycles, tSort, tSortInt,
                   findReachables, findReachablesIO,
+                  findReachableTargetsIO,
                   transposeGraph,
                   hasPath,
                   findPath,
@@ -27,12 +28,15 @@ module GraphWrapper (
 
 import Data.Array
 import Data.Array.IO
+import Control.Monad(forM_, foldM)
 import System.IO.Unsafe
 import Data.Maybe( mapMaybe)
 import qualified Data.List as L
 import qualified Data.Graph as G
+import qualified Data.Tree as T
 import qualified Data.Map as M
 import qualified Data.Set as S
+import qualified Data.IntSet as IS
 
 import PPrint
 import Eval
@@ -226,6 +230,60 @@ findReachablesIO g@(Graph graph ordmap lookuptable _) vs = do
 
 findReachables :: Ord a => Graph a -> [a] -> [[ (a, [a])]]
 findReachables g vs = unsafePerformIO $ findReachablesIO g vs
+
+-- Compute, for each source node in 'srcs', the subset of 'targets' reachable
+-- from it (preserving the order of 'targets').  Uses a single bottom-up pass
+-- over the graph's SCCs (O(V + E) graph traversal with IntSet sharing) instead
+-- of O(|srcs| * (V + E)) independent DFS traversals with path construction.
+findReachableTargetsIO :: Ord a => Graph a -> [a] -> [a] -> IO [(a, [a])]
+findReachableTargetsIO _ [] _ = return []
+findReachableTargetsIO _ srcs [] = return [(s, []) | s <- srcs]
+findReachableTargetsIO g@(Graph graph ordmap _ _) srcs targets = do
+    g_immut <- freeze graph
+    let bnds@(lo, hi) = bounds g_immut
+    if lo > hi
+      then return [(s, []) | s <- srcs]
+      else do
+        -- Assign dense target indices 0..K-1 in the exact order of 'targets'
+        let indexedTargets =
+                [ (tid, v, t)
+                | (tid, (v, t)) <- zip [0::Int ..]
+                    [ (v, t) | t <- targets, Just v <- [M.lookup t ordmap] ]
+                ]
+            numTargets = length indexedTargets
+        if numTargets == 0
+          then return [(s, []) | s <- srcs]
+          else do
+            let targetArr = listArray (0, numTargets - 1) [ t | (_, _, t) <- indexedTargets ]
+            targetAt <- newArray bnds [] :: IO (IOArray G.Vertex [Int])
+            forM_ indexedTargets $ \(tid, v, _) -> do
+                prev <- readArray targetAt v
+                writeArray targetAt v (tid : prev)
+            reach <- newArray bnds IS.empty :: IO (IOArray G.Vertex IS.IntSet)
+            -- Data.Graph.scc returns SCCs in reverse topological order (sinks first)
+            forM_ (G.scc g_immut) $ \tree -> do
+                let comp = T.flatten tree
+                ownTids <- foldM (\acc u -> do
+                                    tids <- readArray targetAt u
+                                    return (L.foldl' (flip IS.insert) acc tids))
+                                 IS.empty comp
+                reachSet <- foldM (\acc u ->
+                                     foldM (\acc' w -> do
+                                              rw <- readArray reach w
+                                              return (if IS.null rw then acc' else IS.union acc' rw))
+                                           acc (g_immut ! u))
+                                  ownTids comp
+                when (not (IS.null reachSet)) $
+                    forM_ comp $ \u -> writeArray reach u reachSet
+            mapM (\s -> case M.lookup s ordmap of
+                          Nothing -> return (s, [])
+                          Just sv -> do
+                              rs <- readArray reach sv
+                              return (s, [ targetArr ! tid | tid <- IS.toAscList rs ]))
+                 srcs
+  where
+    when True  act = act
+    when False _   = return ()
 
 -- ----------
 

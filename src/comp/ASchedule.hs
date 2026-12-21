@@ -19,6 +19,12 @@ import Prelude hiding ((<>))
 
 import Data.List
 import Data.Maybe
+import Data.IORef(IORef, newIORef, readIORef, writeIORef)
+import Data.Word(Word64)
+import GHC.Clock(getMonotonicTimeNSec)
+import System.Environment(lookupEnv)
+import System.IO(hPutStrLn, stderr)
+import Text.Printf(printf)
 import Control.Monad(when, foldM)
 import Control.Monad.Except(ExceptT, runExceptT, throwError)
 import Control.Monad.State(StateT, runStateT, lift, get, put)
@@ -86,6 +92,28 @@ import PreIds(idErrorTask)
 
 trace_ncsets :: Bool
 trace_ncsets = "-trace-ncsets" `elem` progArgs
+
+schedTimingEnabled :: Bool
+schedTimingEnabled = unsafePerformIO (isJust <$> lookupEnv "BSC_SCHED_TIMING")
+{-# NOINLINE schedTimingEnabled #-}
+
+schedTimingRef :: IORef Word64
+schedTimingRef = unsafePerformIO (newIORef 0)
+{-# NOINLINE schedTimingRef #-}
+
+schedMarkReset :: String -> SM ()
+schedMarkReset modName = when schedTimingEnabled $ convIO $ do
+    now <- getMonotonicTimeNSec
+    writeIORef schedTimingRef now
+    hPutStrLn stderr ("[sched-timing] === module " ++ modName ++ " ===")
+
+schedMark :: String -> SM ()
+schedMark label = when schedTimingEnabled $ convIO $ do
+    now <- getMonotonicTimeNSec
+    prev <- readIORef schedTimingRef
+    writeIORef schedTimingRef now
+    let ms = fromIntegral (now - prev) / 1.0e6 :: Double
+    hPutStrLn stderr (printf "[sched-timing] %-32s %8.1f ms" label ms)
 trace_usemap :: Bool
 trace_usemap = "-trace-usemap" `elem` progArgs
 trace_mutatormap :: Bool
@@ -503,6 +531,7 @@ type Step1Output =
 aSchedule_step1 :: ErrorHandle -> Flags -> String -> a -> APackage
                 -> SM Step1Output
 aSchedule_step1 errh flags prefix pps amod = do
+  schedMarkReset (ppString (apkg_name amod))
   -- ====================
   -- Definitions
 
@@ -623,6 +652,8 @@ aSchedule_step1 errh flags prefix pps amod = do
   s <- get
   put (s { sm_method_uses_map = Just methodUseMap,
            sm_rule_uses_map = Just ruleUseMap })
+  when schedTimingEnabled $ deepseq (M.size ruleUseMap, M.size methodUseMap, length new_defs) $
+      schedMark ("buildUseMaps (R=" ++ show (length rules) ++ ",M=" ++ show (M.size methodUseMap) ++ ")")
 
   when trace_sched_steps $ traceM "defs"
 
@@ -667,6 +698,7 @@ aSchedule_step1 errh flags prefix pps amod = do
   let str = "aschedule_" ++ ppString nm
   disjointState0
       <- convIO $ initDisjointTestState str errh flags defs state ruletriple
+  schedMark "initDisjointTestState"
 
   -- dump ncSetCF when flagged
   when trace_ncsets $
@@ -701,6 +733,7 @@ aSchedule_step1 errh flags prefix pps amod = do
   -- to produce a static rule order (if not, taint the .ba file)
   gen_backend1 <- verifyStaticScheduleOneRule errh flags gen_backend0
                       ruleBetweenMap rulePCConflictUseMap
+  schedMark "verifySafeRuleActions+1Rule"
 
   when trace_sched_steps $ traceM "verifySafeRuleActions"
 
@@ -713,6 +746,8 @@ aSchedule_step1 errh flags prefix pps amod = do
   -- determine which rule conditions are disjoint
   (disjoint_set, disjointState2) <-
       convIO $ genDisjointSet disjointState1 (map ruleName rules) schedPragmas
+  when schedTimingEnabled $ seq (S.size disjoint_set) $
+      schedMark ("genDisjointSet (sz=" ++ show (S.size disjoint_set) ++ ")")
 
   -- XXX use ordPair to reduce the set size?
   let rule_disjoint r1 r2 = if (r1 == r2)
@@ -740,6 +775,7 @@ aSchedule_step1 errh flags prefix pps amod = do
   -- for better memory performance, force the computation
   deepseq (G.toList cfConflictMap0) $
       when trace_sched_steps $ traceM ("forcing cfConflictMap0")
+  schedMark "cfConflictMap0"
 
   -- ====================
   -- PC conflict graph
@@ -763,6 +799,7 @@ aSchedule_step1 errh flags prefix pps amod = do
   -- for better memory performance, force the computation
   deepseq (G.toList scConflictMap0) $
       when trace_sched_steps $ traceM ("forcing scConflictMap0")
+  schedMark "pc+scConflictMap0"
 
   -- ====================
 
@@ -914,6 +951,7 @@ aSchedule_step1 errh flags prefix pps amod = do
   -- record the RAT in the state
   s <- get
   put (s { sm_resource_alloc_table = Just resAllocTable })
+  when schedTimingEnabled $ seq (length resDrops) $ schedMark "crossDomain+rSchedule"
 
   -- Converts the triplets in resDrops to conflict edges (in both directions)
   let resDrops' = tr "let resDrops'" $
@@ -1033,6 +1071,7 @@ aSchedule_step1 errh flags prefix pps amod = do
   --   which is always returned.
   when (not (null cycleDrops)) $
       convEM errh (warnCycleDrops nm cycleDrops)
+  schedMark "scGraph+cycleDrops"
 
   let
       -- scConflictMapResources updated to be acyclic
@@ -1302,6 +1341,7 @@ aSchedule_step2 errh flags prefix pps urgency_pairs amod ( scConflictMap0
   _ <- tr "urgency order" $
            convEM errh $
            flattenUrgencyMap nm urgencyMap
+  schedMark "step2_erdb+urgency"
 
   -- trace flag to warn if some user-specified urgencies were not added
   when (trace_no_urgency_edge && not (null schedUrgencyEdges_dropped)) $
@@ -1336,6 +1376,7 @@ aSchedule_step2 errh flags prefix pps urgency_pairs amod ( scConflictMap0
   -- has any cycles, and report them as errors
   tr "checkCombinedGraphForCycles" $
       checkCombinedGraphForCycles errh nm seq_map seq_graph
+  schedMark "mkCombinedGraph+checkCycles"
 
   -- now check for dynamic scheduling; this assumes that the graph has no
   -- cycles (thus, the flattening before it) and it returns biasing edges
@@ -1358,6 +1399,7 @@ aSchedule_step2 errh flags prefix pps urgency_pairs amod ( scConflictMap0
           ruleBetweenMap ruleMethodUseMap ifcRuleNames userRuleNames
           exclusive_rules_db cf_rules_test setToTestForStaticSchedule
           seq_map seq_graph sched_id_order
+  when schedTimingEnabled $ seq (length implied_edges) $ schedMark "verifyStaticScheduleTwoRules"
 
   -- the implied edges are only between CF/ME rules so it is OK to add them all
   let seq_graph_implied = addEdgesToCSGraph implied_edges seq_graph
@@ -1381,6 +1423,7 @@ aSchedule_step2 errh flags prefix pps urgency_pairs amod ( scConflictMap0
   -- record the sched order in the state
   s <- get
   put (s { sm_sched_order = Just (map csNodeToSchedNode seq_order) })
+  when schedTimingEnabled $ seq (length seq_order) $ schedMark "flattenCombinedGraph"
 
   return ( scConflictMap0
          , cfConflictMap0
@@ -1527,6 +1570,8 @@ aSchedule_step3 errh flags prefix pps amod ( scConflictMap0
       warnAndRecordArbitraryEarliness flags nm final_reverse_earliness_order
           cf_or_disjoint ruleUseMap cfConflictMapFinal scConflictMapFinal
           sched_id_order userARulesMap
+  when schedTimingEnabled $ seq (length arb_urgency_edges + length arb_earliness_edges) $
+      schedMark "esposito+warnArbitrary"
 
   -- ====================
   -- We also need to add arbitrary execution order edges for CF and ME rules
@@ -1705,6 +1750,7 @@ aSchedule_step3 errh flags prefix pps amod ( scConflictMap0
   -- record the sched info in the state
   s <- get
   put (s { sm_v_sched_info = Just vSchedInfo })
+  schedMark "rrdb+rSchedInfo+vSchedInfo"
 
   -- dump vSchedInfo if flagged
   when trace_schedinfo $ do
@@ -1737,8 +1783,14 @@ aSchedule_step3 errh flags prefix pps amod ( scConflictMap0
       pred_map = M.fromListWith (++) preds
       unsyncSet = makeUnsyncSet state
 
-      assertFn = verifyAssertion schedule pred_map ruleBeforeMap
+      assertFn = verifyAssertion schedule esposito_maps pred_map ruleBeforeMap
                      unsyncSet rule_meths sched_id_order
+      esposito_maps =
+          case schedule of
+            ASchedule ss _ ->
+                [ (sch, case sch of
+                          ASchedEsposito fs -> M.fromListWith (\_ old -> old) fs)
+                | sch <- ss ]
 
   tr "mapM_ verifyAssertion" $
       mapM_ assertFn assertions
@@ -3511,18 +3563,19 @@ fixMethodConflictInfo ((rOrig, rs):rss) (MethodConflictInfo sCF sSB _ _ sSBR sC 
 -- Verify rule assertions
 --
 
-verifyAssertion :: ASchedule -> (M.Map CSNode [CSNode]) ->
+verifyAssertion :: ASchedule -> [(AScheduler, M.Map ARuleId [ARuleId])] ->
+                   (M.Map CSNode [CSNode]) ->
                    RuleBeforeMap -> (S.Set MethodId) ->
                    (M.Map ARuleId [MethodId]) -> SchedOrdMap ->
                    (ARuleId,RulePragma) -> SM ()
-verifyAssertion sch@(ASchedule ss _) pred_map before_map unsync_set meth_map sched_id_order a@(rid, rpragma) =
+verifyAssertion sch@(ASchedule _ _) esposito_maps pred_map before_map unsync_set meth_map sched_id_order a@(rid, rpragma) =
     do let check_fire_when_enabled = (rpragma == RPfireWhenEnabled) ||
                                      (rpragma == RPclockCrossingRule)
            check_no_rules_before = (rpragma == RPcanScheduleFirst) ||
                                    (rpragma == RPclockCrossingRule)
            check_no_unsync_methods = (rpragma == RPclockCrossingRule)
            fwe_msgs = if check_fire_when_enabled
-                      then mapMaybe (verifyAssertionSr a) ss
+                      then mapMaybe (verifyAssertionSr a) esposito_maps
                       else []
            before_sched = M.findWithDefault [] (mkCSNSched sched_id_order rid) pred_map
            before_exec  = M.findWithDefault [] (mkCSNExec  sched_id_order rid) pred_map
@@ -3548,10 +3601,10 @@ verifyAssertion sch@(ASchedule ss _) pred_map before_map unsync_set meth_map sch
               throwError (EMsgs emsgs)
 
 -- Given an assertion and a scheduler group, returns Maybe EMsg
-verifyAssertionSr :: (ARuleId, RulePragma) -> AScheduler -> Maybe EMsg
-verifyAssertionSr a@(r,rpragma) sch@(ASchedEsposito fs)
+verifyAssertionSr :: (ARuleId, RulePragma) -> (AScheduler, M.Map ARuleId [ARuleId]) -> Maybe EMsg
+verifyAssertionSr a@(r,rpragma) (sch@(ASchedEsposito _), fsMap)
   | (rpragma == RPfireWhenEnabled) || (rpragma == RPclockCrossingRule) =
-    case (lookup r fs) of
+    case (M.lookup r fsMap) of
         Nothing -> Nothing
         Just [] -> Nothing
         Just conflicts ->
@@ -4041,8 +4094,23 @@ conflicts (NoConflictSet ncset) us1 us2 =
 -- pick nodes to drop to make graph acyclic
 drops :: [(ARuleId, [ARuleId])] -> [(ARuleId, ARuleId, [Conflicts])]
 drops [] = []
-drops graph@(_:_) = concat [thd (drops' mGraph (S.singleton root) [root] S.empty root) | (root:_) <- scc graph]
-  where mGraph = M.fromList graph
+drops graph@(_:_) = concatMap dropsComp (scc graph)
+  where
+    mGraph = M.fromList graph
+    -- A singleton SCC cannot contain a cycle unless it has a self-loop
+    dropsComp [root] =
+        case M.lookup root mGraph of
+          Just children | root `elem` children -> [(root, root, [CCycle [root, root]])]
+          _ -> []
+    -- Restrict DFS to vertices within this multi-vertex SCC; edges leaving
+    -- the SCC can never return to it and thus cannot form a cycle.
+    dropsComp comp@(root:_:_) =
+        let compSet = S.fromList comp
+            subGraph = M.fromList
+                [ (v, filter (`S.member` compSet) (M.findWithDefault [] v mGraph))
+                | v <- comp ]
+        in  thd (drops' subGraph (S.singleton root) [root] S.empty root)
+    dropsComp [] = []
 
 -- Conceptually, takes a graph and a list of nodes reached so far and returns a pair
 -- of a graph without cycles and a list of conflict edges used to

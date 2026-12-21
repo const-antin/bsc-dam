@@ -11,7 +11,7 @@ import System.IO.Unsafe(unsafePerformIO)
 import System.CPUTime(getCPUTime)
 import Control.Monad(when, unless)
 import Control.Monad.Trans(MonadIO(..))
-import Data.Maybe(fromMaybe)
+import Data.Maybe(fromMaybe, isNothing)
 import qualified Data.Set as S
 import System.Time -- XXX: from old-time package
 -- hbc libs
@@ -73,8 +73,10 @@ dump :: (PPrint a, NFData a) =>
         ErrorHandle -> Flags -> TimeInfo -> DumpFlag -> DumpNames -> a
      -> IO TimeInfo
 dump errh flags t d names a =
-        deepseq a          -- force evaluation
-        dumpStr errh flags t d names (ppReadable a)
+        let run = dumpStr errh flags t d names (ppReadable a)
+        in if isNothing (dumpInfo flags d) && (d == DFbinary || d == DFimports)
+           then run
+           else deepseq a run -- force evaluation
 
 ddump :: (PPrint a, NFData a) =>
         ErrorHandle -> Flags -> TimeInfo -> DumpFlag -> DumpNames -> a
