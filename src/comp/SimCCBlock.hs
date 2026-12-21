@@ -816,7 +816,16 @@ wideExtractPrim ret out_width e hi lo =
                                                             , mkUInt32 32, mkUInt32 lo
                                                             ] ++ w_ret)
          else if (out_width > 32)
-              then mkPrimCall ret out_width "Extract" [e, aNat hi, aNat lo]
+              then case e of
+                     ASDef {} | (lo `rem` 32) == 0 && out_width == 64 ->
+                       let wLo = cCast (bitsType 64 CTunsigned) ((v `cDot` "get_whole_word") `cCall` [ mkUInt32 (lo `quot` 32) ])
+                           wHi = cCast (bitsType 64 CTunsigned) ((v `cDot` "get_whole_word") `cCall` [ mkUInt32 ((lo `quot` 32) + 1) ])
+                       in return $ (wHi `cLShift` mkUInt32 32) `cBitOr` wLo
+                     ASPort {} | (lo `rem` 32) == 0 && out_width == 64 ->
+                       let wLo = cCast (bitsType 64 CTunsigned) ((v `cDot` "get_whole_word") `cCall` [ mkUInt32 (lo `quot` 32) ])
+                           wHi = cCast (bitsType 64 CTunsigned) ((v `cDot` "get_whole_word") `cCall` [ mkUInt32 ((lo `quot` 32) + 1) ])
+                       in return $ (wHi `cLShift` mkUInt32 32) `cBitOr` wLo
+                     _ -> mkPrimCall ret out_width "Extract" [e, aNat hi, aNat lo]
               else if (((lo `rem` 32) == 0) && (out_width == 32))
                    then return $ (v `cDot` "get_whole_word") `cCall` [ mkUInt32 (lo `quot` 32) ]
                    else if ((lo `quot` 32) == (hi `quot` 32))
@@ -851,7 +860,7 @@ wideConcatPrim ret out_width args =
            add_concat_part base (e,sh,w) =
              if (((sh `rem` 32) == 0) && (w == 32))
              then (base `cDot` "set_whole_word") `cCall` [e, mkUInt32 (sh `quot` 32)]
-             else if ((sh `quot` 32) == ((sh + w) `quot` 32))
+             else if (w > 0 && w < 31 && (sh `quot` 32) == ((sh + w - 1) `quot` 32))
                   then (base `cDot` "set_bits_in_word") `cCall` [e, mkUInt32 (sh `quot` 32), mkUInt32 (sh `rem` 32), mkUInt32 w]
                   else (base `cDot` "build_concat") `cCall` [e, mkUInt32 sh, mkUInt32 w]
        if w_wret
