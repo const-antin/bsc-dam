@@ -4,7 +4,7 @@ module SimBlocksToC ( simBlocksToC
                     ) where
 
 import Data.Bits(shiftR, (.&.))
-import Data.List(find, genericLength, sortBy, groupBy, foldl')
+import Data.List(find, genericLength, sortBy, groupBy, foldl', intersperse)
 import Data.List.Split(wordsBy)
 import Data.Maybe(catMaybes, isJust, fromJust)
 import Data.Function(on)
@@ -294,7 +294,30 @@ modName sb = fst (sb_naming_fn sb [])
 schedCallsForeignFn :: SimCCSched -> Bool
 schedCallsForeignFn sched = fnCallsForeignFn (sched_fn sched)
 
+-- Greedy LPT bin-packing of weighted items into K balanced buckets.
+packBuckets :: Int -> [(Int, a)] -> [[a]]
+packBuckets k items
+  | k <= 1 || null items = [map snd items]
+  | otherwise =
+      let sorted = sortBy (flip compare `on` fst) items
+          initBuckets = replicate (min k (length items)) (0 :: Int, [])
+          insertOne (w, x) bs =
+            let pickMin (bestI, bestW) (i, (bw, _)) =
+                  if bw < bestW then (i, bw) else (bestI, bestW)
+                indexed = zip [(0 :: Int)..] bs
+                (minIdx, _) = case indexed of
+                                ((i0, (w0, _)) : rest) -> foldl' pickMin (i0, w0) rest
+                                [] -> (0, 0)
+                upd i (bw, xs)
+                  | i == minIdx = (bw + w, x : xs)
+                  | otherwise   = (bw, xs)
+            in zipWith upd [0..] bs
+          packed = foldl' (flip insertOne) initBuckets sorted
+      in [ reverse xs | (_, xs) <- packed, not (null xs) ]
+
 -- Convert the block for a module into .cxx and .h files
+-- (automatically splitting large modules into balanced <mod>_part_<i>.cxx
+-- translation units for parallel C++ compilation and parallel codegen).
 convertModuleBlock :: Flags -> SBMap -> ForeignFuncMap ->
                        M.Map SBId (M.Map (Bool,AId) ClockDomain) ->
                        M.Map SBId (S.Set AId) ->
@@ -304,34 +327,73 @@ convertModuleBlock :: Flags -> SBMap -> ForeignFuncMap ->
                        IO [String]
 convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map clk_prop_map reused_set top_blk writeFileC sb = do
     let name = sb_name sb
-        dom_map = M.findWithDefault M.empty (sb_id sb) clk_map
-        wide_defs = M.findWithDefault S.empty (sb_id sb) wdef_mod_map
-        clk_prop_dom_map = M.findWithDefault M.empty (sb_id sb) clk_prop_map
-        wdef_inst_map = if S.null wide_defs then M.empty else M.singleton "" wide_defs
-        uses_foreign_fn = blockCallsForeignFn sb
-        is_top = (sb_id sb) == top_blk
-
-        -- list of subblocks that need to be included
-        include_ids = ordNub (map (\(id,_,_)->id) (sb_state sb))
-
-        -- class declaration (for the H file)
-        class_decl = simCCBlockToClassDeclaration sb_map sb
-
-        -- method definitions (for the CXX file)
-        (method_defs, state) =
-            runState (simCCBlockToClassDefinition sb_map wdef_mod_map clk_prop_dom_map dom_map sb)
-                     (initialState ff_map wdef_inst_map (unSpecTo flags))
-        lit_defs = mkLiteralDecls (literals state)
-        str_defs = mkStringDecls (M.toList (str_map state))
-        class_defs = lit_defs ++ str_defs ++ method_defs
     if (S.member name reused_set)
-    then return [] -- don't generate any files for reused blocks
-    else mkCxxAndH flags sb_map name uses_foreign_fn is_top
-                   ( include_ids
-                   , [class_decl]
-                   , class_defs
-                   )
-                   writeFileC
+      then return [] -- don't generate any files for reused blocks
+      else do
+        mSplitEnv <- lookupEnv "BSC_SPLIT_MOD_PARTS"
+        let dom_map = M.findWithDefault M.empty (sb_id sb) clk_map
+            wide_defs = M.findWithDefault S.empty (sb_id sb) wdef_mod_map
+            clk_prop_dom_map = M.findWithDefault M.empty (sb_id sb) clk_prop_map
+            wdef_inst_map = if S.null wide_defs then M.empty else M.singleton "" wide_defs
+            is_top = (sb_id sb) == top_blk
+            include_ids = ordNub (map (\(id,_,_)->id) (sb_state sb))
+            class_decl = simCCBlockToClassDeclaration sb_map sb
+            (coreConv, splitItems) =
+                simCCBlockToClassDefinitionSplit sb_map wdef_mod_map clk_prop_dom_map dom_map sb
+            totalWeight = sum (map fst splitItems)
+            numParts =
+              case mSplitEnv >>= readMaybe of
+                Just n | n <= 1 -> 1
+                Just n | totalWeight >= 200 -> min n (length splitItems)
+                Nothing | totalWeight >= 8000 -> min 16 (max 4 (totalWeight `div` 8000))
+                _ -> 1
+        if numParts <= 1
+          then do
+            let uses_foreign_fn = blockCallsForeignFn sb
+                (method_defs, state) =
+                    runState (simCCBlockToClassDefinition sb_map wdef_mod_map clk_prop_dom_map dom_map sb)
+                             (initialState ff_map wdef_inst_map (unSpecTo flags))
+                lit_defs = mkLiteralDecls (literals state)
+                str_defs = mkStringDecls (M.toList (str_map state))
+                class_defs = lit_defs ++ str_defs ++ method_defs
+            mkCxxAndH flags sb_map name uses_foreign_fn is_top
+                      ( include_ids
+                      , [class_decl]
+                      , class_defs
+                      )
+                      writeFileC
+          else do
+            let (core_defs, coreState) =
+                    runState coreConv (initialState ff_map wdef_inst_map (unSpecTo flags))
+                core_lits = mkLiteralDecls (literals coreState)
+                core_strs = mkStringDecls (M.toList (str_map coreState))
+                core_all  = core_lits ++ core_strs ++ core_defs
+                buckets   = packBuckets numParts splitItems
+                h_file_name = mkHName Nothing "" name
+                emitPart (partIdx, items) = do
+                  let fnItems   = [ fn | Left fn <- items ]
+                      fragItems = [ fg | Right fg <- items ]
+                      pForeign  = any fnCallsForeignFn fnItems
+                      (fnDefs, pState) =
+                        runState (simCCBlockConvertPartFns sb_map wdef_mod_map sb fnItems)
+                                 (initialState ff_map wdef_inst_map (unSpecTo flags))
+                      pLits = mkLiteralDecls (literals pState)
+                      pStrs = mkStringDecls (M.toList (str_map pState))
+                      pIncs = [ cpp_include "bluesim_primitives.h"
+                              , cpp_include h_file_name ]
+                              ++ (if pForeign then [cpp_include "imported_BDPI_functions.h"] else [])
+                              ++ [ blankLines 1 ]
+                      pFrags = pIncs ++ pLits ++ pStrs ++ fnDefs ++ intersperse (blankLines 1) fragItems
+                      pName  = mkCxxName Nothing "" (name ++ "_part_" ++ show partIdx)
+                  writeFileC pName (renderCCFragment $ program pFrags)
+            base_names <- mkCxxAndH flags sb_map name False is_top
+                                    ( include_ids
+                                    , [class_decl]
+                                    , core_all
+                                    )
+                                    writeFileC
+            part_names <- parMapIO emitPart (zip [(0 :: Int)..] buckets)
+            return $ base_names ++ part_names
 
 -- Convert the schedule and reset functions into .cxx and .h files
 convertSchedules :: Flags -> TimeInfo -> SBId ->

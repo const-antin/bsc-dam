@@ -21,6 +21,8 @@ module SimCCBlock( SBId
                  , mkStringLiteralName
                  , simCCBlockToClassDeclaration
                  , simCCBlockToClassDefinition
+                 , simCCBlockToClassDefinitionSplit
+                 , simCCBlockConvertPartFns
                  , simCCScheduleToFunctionDefinition
                  , simCCScheduleSplit
                  , moduleType
@@ -1557,6 +1559,19 @@ vcdHdrFnProto scope =
   in function (unsigned . int) (mkVar (prefix ++ "dump_VCD_defs"))
                                [ unsigned . int $ (mkVar "levels") ]
 
+vcdChunkSize :: Int
+vcdChunkSize = 1000
+
+vcdHdrChunkFnProto :: Maybe String -> Int -> CCFragment
+vcdHdrChunkFnProto scope c =
+  let prefix = maybe "" (++ "::") scope
+  in function (unsigned . int) (mkVar (prefix ++ "dump_VCD_defs_chunk_" ++ show c))
+                               [ unsigned . int $ (mkVar "num") ]
+
+vcdDefsChunkFnProto :: SimCCBlock -> Maybe String -> Int -> CCFragment
+vcdDefsChunkFnProto sb scope c =
+  vcdDumpFnProto sb scope ("vcd_defs_chunk_" ++ show c) False
+
 vcdDumpFnProto :: SimCCBlock -> Maybe String -> String -> Bool -> CCFragment
 vcdDumpFnProto sb scope name with_levels =
   let prefix = maybe "" (++ "::") scope
@@ -1675,15 +1690,22 @@ simCCBlockToClassDeclaration sb_map sb =
       vcd_hdr     = decl $ vcdHdrFnProto Nothing
       is_string_type (ATString _) = True
       is_string_type _            = False
-      has_members = any (not . null) [ sb_resetDefs sb
-                                     , [ (t,i)
-                                       | (t,i) <- ((sb_privateDefs sb) ++ (sb_publicDefs sb))
-                                       , not (is_string_type t)
-                                       ]
-                                     ]
+      vcd_member_count = length (sb_resetDefs sb)
+                       + length [ () | (t,_) <- (sb_privateDefs sb ++ sb_publicDefs sb), not (is_string_type t) ]
+      vcd_item_count   = vcd_member_count + length (sb_methodPorts sb)
+      num_vcd_chunks   = if vcd_item_count > vcdChunkSize
+                         then (vcd_item_count + vcdChunkSize - 1) `div` vcdChunkSize
+                         else 0
+      has_members = vcd_member_count > 0
       has_prims = or [ isPrimBlock sub | (sub,_,_) <- sb_state sb ]
       has_submodules = or [ not (isPrimBlock sub) | (sub,_,_) <- sb_state sb ]
+      vcd_hdr_chunks = [ decl $ vcdHdrChunkFnProto Nothing c | c <- [0 .. num_vcd_chunks - 1] ]
+      vcd_def_chunks = if has_members
+                       then [ decl $ vcdDefsChunkFnProto sb Nothing c | c <- [0 .. num_vcd_chunks - 1] ]
+                       else []
       vcd_changes = [ decl $ vcdFnProto sb Nothing ]
+                    ++ vcd_hdr_chunks
+                    ++ vcd_def_chunks
                     ++
                     (if has_members
                      then [decl $ vcdDumpFnProto sb Nothing "vcd_defs" False]
@@ -1773,395 +1795,419 @@ symOrd (str1,sym1) (str2,sym2) =
                       GT -> GT
               GT -> GT
 
+-- Helper to populate blk_wdata with descendant wide defs for modular segments
+-- and set the block's gate map in ConvState.
+initBlockConvState :: SBMap -> M.Map SBId (S.Set AId) -> SimCCBlock -> State ConvState ()
+initBlockConvState sb_map wdef_mod_map sb = do
+  let has_mod_segs = any (\(mcd, _) -> isNothing mcd) (sb_rules sb)
+      collectDescWDefs prefix cur_sb =
+          concat [ let inst_s = getIdString inst_id
+                       full_p = if null prefix then inst_s else prefix ++ "." ++ inst_s
+                   in case M.lookup child_sbid sb_map of
+                        Just child_sb | not (isPrimBlock child_sbid) ->
+                          let wds = M.findWithDefault S.empty child_sbid wdef_mod_map
+                              here = if S.null wds then [] else [(full_p, wds)]
+                          in here ++ collectDescWDefs full_p child_sb
+                        _ -> []
+                 | (child_sbid, inst_id, _) <- sb_state cur_sb
+                 ]
+  when has_mod_segs $ do
+    let desc_wmap = M.fromList (collectDescWDefs "" sb)
+    modify' (\s -> s { blk_wdata = M.union (blk_wdata s) desc_wmap })
+  setGateMap (sb_gateMap sb)
+
+-- Convert a subset of a SimCCBlock's SimCCFns (rules/methods/resets) inside an
+-- independent translation unit (<mod>_part_<i>.cxx).
+simCCBlockConvertPartFns :: SBMap -> M.Map SBId (S.Set AId) -> SimCCBlock -> [SimCCFn] -> StmtsConv
+simCCBlockConvertPartFns sb_map wdef_mod_map sb fns = do
+  initBlockConvState sb_map wdef_mod_map sb
+  let scope = Just (pfxMod ++ sb_name sb)
+  res <- mapM (simFnToCDefinition False scope [] []) fns
+  return (intersperse (blankLines 1) res)
+
+-- Split-capable class definition builder:
+-- Returns (coreDefsConv, splittableItems) where coreDefsConv builds the core
+-- definitions (ctor, static_resets, set_rst/set_clk, dump_state, thin VCD wrappers)
+-- and splittableItems holds (weight, Either SimCCFn CCFragment) for all rules,
+-- methods, resets, init_symbols_*, and chunked VCD functions.
+simCCBlockToClassDefinitionSplit :: SBMap -> M.Map SBId (S.Set AId) ->
+                                    M.Map ClockDomain [(AId, ClockDomain)] ->
+                                    M.Map (Bool,AId) ClockDomain ->
+                                    SimCCBlock ->
+                                    (StmtsConv, [(Int, Either SimCCFn CCFragment)])
+simCCBlockToClassDefinitionSplit sb_map wdef_mod_map clk_prop_dom_map sch_map sb =
+  let scope = Just (pfxMod ++ (sb_name sb))
+      state_defs = map (addSBArgs sb_map) (sb_state sb)
+      task_id_set = S.fromList (sb_taskDefs sb)
+      pub_def_inits = mapMaybe (mkCtorInit task_id_set) (sb_publicDefs sb)
+      pri_def_inits = mapMaybe (mkCtorInit task_id_set) (sb_privateDefs sb)
+      symbols = sortBy symOrd $ [ (getIdString i, SymParam i sz)
+                                | (ATBit sz, i, False) <- sb_parameters sb
+                                ] ++
+                                [ (getIdString i, SymPort i (aSize t))
+                                | (t, i, True) <- sb_parameters sb ] ++
+                                [ (getIdString i, SymPort i (aSize t))
+                                | (t, _, vn) <- sb_methodPorts sb
+                                , let i = vName_to_id vn ] ++
+                                [ (getIdString i, SymDef i (aSize t))
+                                | (t, i) <- sb_publicDefs sb
+                                , isOkId i ] ++
+                                [ (getIdString i, SymModule i)
+                                | (_, i, _) <- sb_state sb ] ++
+                                [ (getIdString i, SymRule)
+                                | (i,_) <- concatMap snd (sb_rules sb) ]
+      num_symbols = length symbols
+      num_symbol_groups = max 1 ((num_symbols + 200) `div` 500)
+      symbol_group_size = num_symbols `div` num_symbol_groups
+      splitUp 1 _  xs = [xs]
+      splitUp n sz xs = let (group,rest) = splitAt sz xs
+                        in group:(splitUp (n-1) sz rest)
+      symbol_groups = splitUp num_symbol_groups symbol_group_size (zip [0..] symbols)
+
+      symbol_init_fns =
+          [ define proto (block body)
+          | (n,syms) <- (zip [0..] symbol_groups)
+          , let proto = symInitFnProto scope n
+          , let body = concatMap mkSymbolInit syms
+          ]
+
+      static_resets =
+          map (simFnToStaticCDefinition (pfxMod ++ (sb_name sb)))
+              (filterOutputResets (sb_resetSources sb) (sb_resets sb))
+      set_rst_fns = map (setResetFnDef scope) (sb_outputResets sb)
+      set_clk_fns = map (\dom -> setClkFnDef scope (M.findWithDefault [] dom clk_prop_dom_map) dom)
+                        (sb_domains sb)
+
+      label = stmt $ (var "printf") `cCall` [ mkStr "%*s%s:\n"
+                                            , var "indent"
+                                            , mkStr ""
+                                            , var "inst_name"
+                                            ]
+      hasState = go S.empty [sb]
+        where
+          go _ [] = False
+          go visited (cur:rest)
+            | S.member (sb_id cur) visited = go visited rest
+            | otherwise =
+                let (prims', subs') = partition isPrimBlock [ sbid | (sbid,_,_) <- sb_state cur ]
+                in if not (null prims')
+                   then True
+                   else go (S.insert (sb_id cur) visited)
+                           (map (lookupSB sb_map) subs' ++ rest)
+      state_dump_body =
+        if (not hasState)
+        then block []
+        else block ([label] ++
+                    [ mkSubCall inst
+                                "dump_state"
+                                [(var "indent") `cAdd` (mkUInt32 2)]
+                                Nothing
+                      | (_,inst,_) <- (sb_state sb) ])
+      state_dump = define (dumpFnProto scope False "dump_state") state_dump_body
+
+      -- VCD dumping routines (chunked into <= vcdChunkSize signals per helper fn when large)
+      rl_map = M.fromList
+                     [ (i, fromJust clk)
+                     | (clk, rls) <- sb_rules sb
+                     , isJust clk
+                     , (_, rl_fn) <- rls
+                     , stmt <- sf_body rl_fn
+                     , i <- defs_written stmt
+                     ]
+      mc_map = M.fromList [ (i,c)
+                          | (c, mths) <- sb_methods sb
+                          , i <- map fst mths
+                          ]
+      lookupMClk i | isRdyId i = M.findWithDefault Nothing (dropReadyPrefixId i) mc_map
+                   | otherwise = M.findWithDefault Nothing i mc_map
+      (ms1,ms2) = partition (\(c,_) -> c == (Just noClockDomain))
+                            (sb_methods sb)
+      ms1' = M.toList $ M.unionsWith (++) $
+             [ M.singleton (lookupMClk i) [(i,f)]
+             | (i,f) <- concatMap snd ms1
+             ]
+      methods' = ms1' ++ ms2
+      meth_map = M.fromList
+                       [ (i, fromJust clk)
+                       | (clk, mths) <- methods'
+                       , (isJust clk) && (fromJust clk /= noClockDomain)
+                       , (_, m_fn) <- mths
+                       , stmt <- sf_body m_fn
+                       , i <- defs_written stmt
+                       ]
+      clk_map = M.unions [ rl_map, meth_map, sch_map ]
+      prims = sortBy cmpIdByName
+                     (catMaybes [ if isPrimBlock sub
+                                  then Just inst
+                                  else Nothing
+                                | (sub,inst,_) <- sb_state sb ])
+      sub_modules = sortBy cmpIdByName
+                           (catMaybes [ if isPrimBlock sub
+                                        then Nothing
+                                        else Just inst
+                                      | (sub,inst,_) <- sb_state sb ])
+      cmp_def (_,i1,_) (_,i2,_) = i1 `cmpIdByName` i2
+      is_string_type (ATString _) = True
+      is_string_type _            = False
+      members = sortBy cmp_def $
+                       [ (t,i,True)
+                       | (t,i) <- (sb_resetDefs sb)
+                       ] ++
+                       [ (t,i,False)
+                       | (t,i) <- ((sb_privateDefs sb) ++
+                                   (sb_publicDefs sb))
+                       , not (is_string_type t)
+                       ]
+      ports = sortBy cmp_def
+                     [ (t,vName_to_id vn,True)
+                     | (t,_,vn) <- sb_methodPorts sb ]
+      all_vcd_items = members ++ ports
+      num_vcd_items = length all_vcd_items
+      use_vcd_chunks = num_vcd_items > vcdChunkSize
+      chunkList _ [] = []
+      chunkList sz xs = let (c, rest) = splitAt sz xs in c : chunkList sz rest
+      vcd_item_chunks = if use_vcd_chunks
+                        then zip [0 :: Int ..] (chunkList vcdChunkSize all_vcd_items)
+                        else []
+
+      num_ids = num_vcd_items + (length prims)
+      num_init = [ (mkVar "vcd_num") `assign`
+                      ((var "vcd_reserve_ids") `cCall`
+                              [var "sim_hdl", mkUInt32 (toInteger num_ids)])
+                 , decl $ (unsigned . int) $
+                     (mkVar "num") `assign` (var "vcd_num")
+                 ]
+      clk_def_loop = [ for (decl $ (unsigned . int) $ (mkVar "clk") `assign` (mkUInt32 0))
+                           ((var "clk") `cLt` ((var "bk_num_clocks") `cCall` [var "sim_hdl"]))
+                           (stmt $ cPreInc (var "clk"))
+                           (stmt $ (var "vcd_add_clock_def") `cCall` [ var "sim_hdl"
+                                                                     , var "this"
+                                                                     , (var "bk_clock_name") `cCall` [var "sim_hdl", var "clk"]
+                                                                     , (var "bk_clock_vcd_num") `cCall` [var "sim_hdl", var "clk"]
+                                                                     ])
+                     ]
+      clk_aliases = [ stmt $ (var "vcd_write_def") `cCall` [var "sim_hdl",num,name,sz]
+                    | (port, dom) <- sb_inputClocks sb
+                    , let clk = var (mkClkDefName dom)
+                    , let num = (var "bk_clock_vcd_num") `cCall` [var "sim_hdl", clk]
+                    , let name = mkStr (getIdString port)
+                    , let sz = mkUInt32 1
+                    ]
+      prim_calls = [ mkSubCall inst "dump_VCD_defs"
+                                    [var "num"]
+                                    (Just (mkVar "num"))
+                     | inst <- prims ]
+      sub_calls = [ mkSubCall inst "dump_VCD_defs"
+                                   [var "l"]
+                                   (Just (mkVar "num"))
+                     | inst <- sub_modules ]
+      (vcd_hdr_body_calls, vcd_hdr_chunk_fns) =
+        if not use_vcd_chunks
+        then (concatMap (mkVCDDef clk_map) all_vcd_items, [])
+        else let calls = [ (mkVar "num") `assign`
+                             ((var ("dump_VCD_defs_chunk_" ++ show c)) `cCall` [var "num"])
+                         | (c, _) <- vcd_item_chunks ]
+                 fns   = [ (length items * 2,
+                            define (vcdHdrChunkFnProto scope c)
+                                   (block (concatMap (mkVCDDef clk_map) items ++ [ret (Just (var "num"))])))
+                         | (c, items) <- vcd_item_chunks ]
+             in (calls, fns)
+      new_l = cTernary ((var "levels") `cEq` (mkUInt32 0))
+                       (mkUInt32 0)
+                       ((var "levels") `cSub` (mkUInt32 1))
+      vcd_recurse =
+        [ decl $ (unsigned . int) $ (mkVar "l") `assign` new_l ] ++
+        sub_calls
+      scope_start = [ stmt $ (var "vcd_write_scope_start") `cCall` [var "sim_hdl", var "inst_name"] ]
+      scope_end = [ stmt $ (var "vcd_write_scope_end") `cCall` [var "sim_hdl"] ]
+      vcd_dump_defs_body =
+        block (scope_start ++
+               num_init ++
+               clk_def_loop ++
+               clk_aliases ++
+               vcd_hdr_body_calls ++
+               prim_calls ++
+               (if (null sub_calls)
+                then []
+                else [ if_cond ((var "levels") `cNe` (mkUInt32 1))
+                               (block vcd_recurse)
+                               Nothing
+                     ]) ++
+               scope_end ++
+               [ ret (Just (var "num")) ]
+               )
+      vcd_dump_defs = define (vcdHdrFnProto scope) vcd_dump_defs_body
+
+      def_name  Nothing  i = aDefIdToC i
+      def_name  (Just x) i = x `cDot` (aUnqualDefIdToString i)
+      port_name Nothing  i = aPortIdToC i
+      port_name (Just x) i = x `cDot` (aUnqualPortIdToString i)
+      vcd_write ct (ty,aid,isPort) =
+        let name        = getIdBaseString aid
+            name_fn     = if isPort then port_name else def_name
+            def         = name_fn Nothing aid
+            backing_def = name_fn (Just (var "backing")) aid
+        in [ stmt $ (var "vcd_write_val") `cCall`
+                      ([var "sim_hdl"] ++ (mkVCDCallArgs ct ty name def))
+           , (stmt backing_def) `assign` def
+           ]
+      vcd_write_x (ty,aid,isPort) =
+        let name_fn = if isPort then port_name else def_name
+            def     = name_fn Nothing aid
+        in  stmt $ (var "vcd_write_x") `cCall`
+                     ([var "sim_hdl"] ++ (mkVCDCallArgs VCDX ty "" def))
+      vcd_write_changed target@(ty,aid,isPort) =
+        let name_fn     = if isPort then port_name else def_name
+            def         = name_fn Nothing aid
+            backing_def = name_fn (Just (var "backing")) aid
+        in [ if_cond (backing_def `cNe` def)
+                     (block (vcd_write VCDChange  target))
+                     Nothing
+           , stmt $ cPreInc (var "num")
+           ]
+      mkVcdDefsBody initNumExpr items =
+        block [ decl $ (unsigned . int) $ (mkVar "num") `assign` initNumExpr
+              , if_cond ((var "dt") `cEq` (var "VCD_DUMP_XS"))
+                        (block (map vcd_write_x items))
+                        (Just (if_cond ((var "dt") `cEq` (var "VCD_DUMP_CHANGES"))
+                                       (block (concatMap vcd_write_changed items))
+                                       (Just (block (concatMap (vcd_write VCDVal) items)))))
+              ]
+      vcd_defs_proto = vcdDumpFnProto sb scope "vcd_defs" False
+      (vcd_defs_body, vcd_defs_chunk_fns) =
+        if not use_vcd_chunks || null members
+        then (mkVcdDefsBody (var "vcd_num") all_vcd_items, [])
+        else let calls = [ stmt $ (var ("vcd_defs_chunk_" ++ show c)) `cCall` [var "dt", var "backing"]
+                         | (c, _) <- vcd_item_chunks ]
+                 fns   = [ (length items * 8,
+                            define (vcdDefsChunkFnProto sb scope c)
+                                   (mkVcdDefsBody (if c == 0
+                                                   then var "vcd_num"
+                                                   else (var "vcd_num") `cAdd` (mkUInt32 (toInteger (c * vcdChunkSize))))
+                                                  items))
+                         | (c, items) <- vcd_item_chunks ]
+             in (block calls, fns)
+
+      vcd_prims_proto = vcdDumpFnProto sb scope "vcd_prims" False
+      vcd_prims_body =
+        block [ mkSubCall inst
+                          "dump_VCD"
+                          [ var "dt"
+                          , (var "backing") `cDot` (aUnqualInstIdToString inst)
+                          ]
+                          Nothing
+              | inst <- prims
+              ]
+      vcd_submodules_proto = vcdDumpFnProto sb scope "vcd_submodules" True
+      vcd_submodules_body =
+        block [ mkSubCall inst
+                          "dump_VCD"
+                          [ var "dt"
+                          , var "levels"
+                          , (var "backing") `cDot` (aUnqualInstIdToString inst)
+                          ]
+                          Nothing
+              | inst <- sub_modules
+              ]
+      vcd_dump_body =
+        block ((if (null members)
+                then []
+                else [ stmt $ (var "vcd_defs") `cCall` [var "dt", var "backing"] ])
+               ++
+                (if (null prims)
+                 then []
+                 else [ stmt $ (var "vcd_prims") `cCall` [var "dt", var "backing"] ])
+               ++
+                (if (null sub_modules)
+                 then []
+                 else [ if_cond ((var "levels") `cNe` (mkUInt32 1))
+                                (stmt $ (var "vcd_submodules") `cCall` [ var "dt"
+                                                                       , (var "levels") `cSub` (mkUInt32 1)
+                                                                       , var "backing"
+                                                                       ])
+                                Nothing
+                      ])
+              )
+      vcd_dump = define (vcdFnProto sb scope) vcd_dump_body
+      vcd_dump_fns = (if (null members)
+                      then []
+                      else [ define vcd_defs_proto vcd_defs_body ])
+                     ++
+                     (if (null prims)
+                      then []
+                      else [ define vcd_prims_proto vcd_prims_body ])
+                     ++
+                     (if (null sub_modules)
+                      then []
+                      else [ define vcd_submodules_proto vcd_submodules_body ])
+      vcds_core = [vcd_dump_defs, vcd_dump] ++ vcd_dump_fns
+
+      coreConv :: StmtsConv
+      coreConv = do
+        initBlockConvState sb_map wdef_mod_map sb
+        setFuncArgs (map snd3 (sb_parameters sb))
+        stateinitlist <- mkStateInitList state_defs
+        setFuncArgs []
+        wideinitlist <- mkWideInitList (pub_def_inits ++ pri_def_inits)
+        let initlist' =
+                [ (var "Module") `cCall` [var "simHdl", var "name", var "parent"] ] ++
+                [ (var (mkClkDefName dom)) `cCall` [var badClockHandleName]
+                | dom <- sb_domains sb
+                ] ++
+                [ (aParamIdToC aid) `cCall` [aArgIdToC aid]
+                | (_,aid,False) <- sb_parameters sb
+                ] ++
+                stateinitlist ++
+                [ (aPortIdToC aid) `cCall` [mkUInt8 1]
+                | (_,aid) <- sb_resetDefs sb
+                ] ++
+                [ (aPortIdToC aid) `cCall` [aArgIdToC aid]
+                | (_,aid,True) <- sb_parameters sb
+                ] ++
+                wideinitlist
+            port_inits = concatMap mkPortInit (sb_methodPorts sb)
+            reset_inits = map mkResetInit (sb_resetSources sb)
+            output_reset_inits = map mkOutputResetInit (sb_outputResets sb)
+            symbol_inits = (mkSymbolHdr num_symbols) ++
+                           (map mkSymbolCall [0..(num_symbol_groups-1)])
+            ctor_body = port_inits ++ reset_inits ++
+                        output_reset_inits ++ symbol_inits
+            constructor = define (mkCtor scope sb) (block ctor_body)
+                              `withInits` initlist'
+            fns =  [comment "Constructor" constructor]
+                ++ [comment "Static handles to reset routines" (blankLines 0)]
+                ++ static_resets
+                ++ [comment ("Functions for the parent module " ++
+                             "to register its reset fns") (blankLines 0)]
+                ++ set_rst_fns
+                ++ [comment "Functions to set the elaborated clock id"
+                            (blankLines 0)]
+                ++ set_clk_fns
+                ++ [comment "State dumping routine" state_dump]
+                ++ [comment "VCD dumping routines" (blankLines 0)]
+                ++ vcds_core
+        return $ intersperse (blankLines 1) fns
+
+      ruleItems   = [ (max 1 (length (sf_body fn)), Left fn) | fn <- get_rule_fns sb ]
+      methodItems = [ (max 1 (length (sf_body fn)), Left (prefixSimFnName pfxMeth fn)) | fn <- get_method_fns sb ]
+      resetItems  = [ (max 1 (length (sf_body fn)), Left fn) | fn <- sb_resets sb ]
+      symItems    = [ (500, Right fn) | fn <- symbol_init_fns ]
+      vcdItems    = [ (w, Right fn) | (w, fn) <- vcd_hdr_chunk_fns ++ vcd_defs_chunk_fns ]
+      splitItems  = ruleItems ++ methodItems ++ resetItems ++ symItems ++ vcdItems
+  in (coreConv, splitItems)
+
 simCCBlockToClassDefinition :: SBMap -> M.Map SBId (S.Set AId) ->
                                M.Map ClockDomain [(AId, ClockDomain)] ->
                                M.Map (Bool,AId) ClockDomain ->
                                SimCCBlock -> StmtsConv
-simCCBlockToClassDefinition sb_map wdef_mod_map clk_prop_dom_map sch_map sb =
-  do let has_mod_segs = any (\(mcd, _) -> isNothing mcd) (sb_rules sb)
-         collectDescWDefs prefix cur_sb =
-             concat [ let inst_s = getIdString inst_id
-                          full_p = if null prefix then inst_s else prefix ++ "." ++ inst_s
-                      in case M.lookup child_sbid sb_map of
-                           Just child_sb | not (isPrimBlock child_sbid) ->
-                             let wds = M.findWithDefault S.empty child_sbid wdef_mod_map
-                                 here = if S.null wds then [] else [(full_p, wds)]
-                             in here ++ collectDescWDefs full_p child_sb
-                           _ -> []
-                    | (child_sbid, inst_id, _) <- sb_state cur_sb
-                    ]
-     when has_mod_segs $ do
-       let desc_wmap = M.fromList (collectDescWDefs "" sb)
-       modify' (\s -> s { blk_wdata = M.union (blk_wdata s) desc_wmap })
-     let scope = Just (pfxMod ++ (sb_name sb))
-         state_defs = map (addSBArgs sb_map) (sb_state sb)
-         task_id_set = S.fromList (sb_taskDefs sb)
-         pub_def_inits = mapMaybe (mkCtorInit task_id_set) (sb_publicDefs sb)
-         pri_def_inits = mapMaybe (mkCtorInit task_id_set) (sb_privateDefs sb)
-         symbols = sortBy symOrd $ [ (getIdString i, SymParam i sz)
-                                   -- deliberately drop non-bit parameters
-                                   -- i.e. real & string
-                                   | (ATBit sz, i, False) <- sb_parameters sb
-                                   ] ++
-                                   [ (getIdString i, SymPort i (aSize t))
-                                   | (t, i, True) <- sb_parameters sb ] ++
-                                   [ (getIdString i, SymPort i (aSize t))
-                                   | (t, _, vn) <- sb_methodPorts sb
-                                   , let i = vName_to_id vn ] ++
-                                   [ (getIdString i, SymDef i (aSize t))
-                                   | (t, i) <- sb_publicDefs sb
-                                   , isOkId i ] ++
-                                   [ (getIdString i, SymModule i)
-                                   | (_, i, _) <- sb_state sb ] ++
-                                   [ (getIdString i, SymRule)
-                                   | (i,_) <- concatMap snd (sb_rules sb) ]
-         num_symbols = length symbols
-         -- we split up symbol initialization to avoid triggering
-         -- gcc optimizer performance problems
-         num_symbol_groups = max 1 ((num_symbols + 200) `div` 500)
-         symbol_group_size = num_symbols `div` num_symbol_groups
-         splitUp 1 sz xs = [xs]
-         splitUp n sz xs = let (group,rest) = splitAt sz xs
-                           in group:(splitUp (n-1) sz rest)
-         symbol_groups = splitUp num_symbol_groups symbol_group_size (zip [0..] symbols)
-     -- put the gate map into the state
-     setGateMap (sb_gateMap sb)
-     -- since state inits can refer to ctor arguments, declare them
-     setFuncArgs (map snd3 (sb_parameters sb))
-     stateinitlist <- mkStateInitList state_defs
-     setFuncArgs []
-     wideinitlist <- mkWideInitList (pub_def_inits ++ pri_def_inits)
-     let initlist' =
-             -- call the superclass constructor
-             [ (var "Module") `cCall` [var "simHdl", var "name", var "parent"] ] ++
-             -- initialize clock handles
-             [ (var (mkClkDefName dom)) `cCall` [var badClockHandleName]
-             | dom <- sb_domains sb
-             ] ++
-             -- set any instantiation parameters
-             [ (aParamIdToC aid) `cCall` [aArgIdToC aid]
-             | (_,aid,False) <- sb_parameters sb
-             ] ++
-             -- instantiate submodules
-             stateinitlist ++
-             -- initialize reset defs (to be off)
-             [ (aPortIdToC aid) `cCall` [mkUInt8 1]
-             | (_,aid) <- sb_resetDefs sb
-             ] ++
-             -- initialize module argument ports
-             [ (aPortIdToC aid) `cCall` [aArgIdToC aid]
-             | (_,aid,True) <- sb_parameters sb
-             ] ++
-             -- initialize wide defs
-             wideinitlist
-         port_inits =
-             -- module argument ports were already taken care of,
-             -- leaving just method ports to be initialized
-             (concatMap mkPortInit (sb_methodPorts sb))
-         reset_inits = map mkResetInit (sb_resetSources sb)
-         output_reset_inits = map mkOutputResetInit (sb_outputResets sb)
-         symbol_inits = (mkSymbolHdr num_symbols) ++
-                        (map mkSymbolCall [0..(num_symbol_groups-1)])
-         ctor_body = port_inits ++ reset_inits ++
-                     output_reset_inits ++ symbol_inits
-         constructor = define (mkCtor scope sb) (block ctor_body)
-                           `withInits` initlist'
-     rules   <- mapM (simFnToCDefinition False scope [] []) (get_rule_fns sb)
-     methods <- mapM (simFnToCDefinition False scope [] []
-                        . prefixSimFnName pfxMeth) (get_method_fns sb)
-     resets  <- mapM (simFnToCDefinition False scope [] []) (sb_resets sb)
-     let static_resets =
-             map (simFnToStaticCDefinition (pfxMod ++ (sb_name sb)))
-                 (filterOutputResets (sb_resetSources sb) (sb_resets sb))
-     let set_rst_fns = map (setResetFnDef scope) (sb_outputResets sb)
-     let set_clk_fns = map (\dom -> setClkFnDef scope (M.findWithDefault [] dom clk_prop_dom_map) dom)
-                           (sb_domains sb)
-
-     -- ----------------------
-     -- Symbol init routines
-
-     let symbol_init_fns =
-             [ define proto (block body)
-             | (n,syms) <- (zip [0..] symbol_groups)
-             , let proto = symInitFnProto scope n
-             , let body = concatMap mkSymbolInit syms
-             ]
-
-     -- ----------------------
-     -- State dumping routines
-
-     let label = stmt $ (var "printf") `cCall` [ mkStr "%*s%s:\n"
-                                               , var "indent"
-                                               , mkStr ""
-                                               , var "inst_name"
-                                               ]
-     let hasState = go S.empty [sb]
-           where
-             go _ [] = False
-             go visited (cur:rest)
-               | S.member (sb_id cur) visited = go visited rest
-               | otherwise =
-                   let (prims, subs) = partition isPrimBlock [ sbid | (sbid,_,_) <- sb_state cur ]
-                   in if not (null prims)
-                      then True
-                      else go (S.insert (sb_id cur) visited)
-                              (map (lookupSB sb_map) subs ++ rest)
-     let state_dump_body =
-           if (not hasState)
-           then block []
-           else block ([label] ++
-                       [ mkSubCall inst
-                                   "dump_state"
-                                   [(var "indent") `cAdd` (mkUInt32 2)]
-                                   Nothing
-                         | (_,inst,_) <- (sb_state sb) ])
-     let state_dump = define (dumpFnProto scope False "dump_state") state_dump_body
-
-     -- --------------------
-     -- VCD dumping routines
-
-     let rl_map = M.fromList
-                        [ (i, fromJust clk)
-                        | (clk, rls) <- sb_rules sb
-                        , isJust clk
-                        , (_, rl_fn) <- rls
-                        , stmt <- sf_body rl_fn
-                        , i <- defs_written stmt
-                        ]
-         mc_map = M.fromList [ (i,c)
-                             | (c, mths) <- sb_methods sb
-                             , i <- map fst mths
-                             ]
-         -- RDY methods now get marked with the clock of the method,
-         -- so this indirection should no longer be needed.
-         lookupMClk i | isRdyId i = M.findWithDefault Nothing (dropReadyPrefixId i) mc_map
-                      | otherwise = M.findWithDefault Nothing i mc_map
-         (ms1,ms2) = partition (\(c,_) -> c == (Just noClockDomain))
-                               (sb_methods sb)
-         ms1' = M.toList $ M.unionsWith (++) $
-                [ M.singleton (lookupMClk i) [(i,f)]
-                | (i,f) <- concatMap snd ms1
-                ]
-         methods' = ms1' ++ ms2
-         meth_map = M.fromList
-                          [ (i, fromJust clk)
-                          | (clk, mths) <- methods'
-                          , (isJust clk) && (fromJust clk /= noClockDomain)
-                          , (_, m_fn) <- mths
-                          , stmt <- sf_body m_fn
-                          , i <- defs_written stmt
-                          ]
-         clk_map = M.unions [ rl_map, meth_map, sch_map ]
-         prims = sortBy cmpIdByName
-                        (catMaybes [ if isPrimBlock sub
-                                     then Just inst
-                                     else Nothing
-                                   | (sub,inst,_) <- sb_state sb ])
-         sub_modules = sortBy cmpIdByName
-                              (catMaybes [ if isPrimBlock sub
-                                           then Nothing
-                                           else Just inst
-                                         | (sub,inst,_) <- sb_state sb ])
-         cmp_def (_,i1,_) (_,i2,_) = i1 `cmpIdByName` i2
-         is_string_type (ATString _) = True
-         is_string_type _            = False
-         members = sortBy cmp_def $
-                          [ (t,i,True)
-                          | (t,i) <- (sb_resetDefs sb)
-                          ] ++
-                          [ (t,i,False)
-                          | (t,i) <- ((sb_privateDefs sb) ++
-                                      (sb_publicDefs sb))
-                          , not (is_string_type t)
-                          ]
-         ports = sortBy cmp_def
-                        [ (t,vName_to_id vn,True)
-                        | (t,_,vn) <- sb_methodPorts sb ]
-         num_ids = (length members) + (length ports) + (length prims)
-
-         -- vcd definitions function
-
-         num_init = [ (mkVar "vcd_num") `assign`
-                         ((var "vcd_reserve_ids") `cCall`
-                                 [var "sim_hdl", mkUInt32 (toInteger num_ids)])
-                    , decl $ (unsigned . int) $
-                        (mkVar "num") `assign` (var "vcd_num")
-                    ]
-         clk_def_loop = [ for (decl $ (unsigned . int) $ (mkVar "clk") `assign` (mkUInt32 0))
-                              ((var "clk") `cLt` ((var "bk_num_clocks") `cCall` [var "sim_hdl"]))
-                              (stmt $ cPreInc (var "clk"))
-                              (stmt $ (var "vcd_add_clock_def") `cCall` [ var "sim_hdl"
-                                                                        , var "this"
-                                                                        , (var "bk_clock_name") `cCall` [var "sim_hdl", var "clk"]
-                                                                        , (var "bk_clock_vcd_num") `cCall` [var "sim_hdl", var "clk"]
-                                                                        ])
-                        ]
-         clk_aliases = [ stmt $ (var "vcd_write_def") `cCall` [var "sim_hdl",num,name,sz]
-                       | (port, dom) <- sb_inputClocks sb
-                       , let clk = var (mkClkDefName dom)
-                       , let num = (var "bk_clock_vcd_num") `cCall` [var "sim_hdl", clk]
-                       , let name = mkStr (getIdString port)
-                       , let sz = mkUInt32 1
-                       ]
-         prim_calls = [ mkSubCall inst "dump_VCD_defs"
-                                       [var "num"]
-                                       (Just (mkVar "num"))
-                        | inst <- prims ]
-         sub_calls = [ mkSubCall inst "dump_VCD_defs"
-                                      [var "l"]
-                                      (Just (mkVar "num"))
-                        | inst <- sub_modules ]
-         member_calls = concatMap (mkVCDDef clk_map) members
-         port_calls   = concatMap (mkVCDDef clk_map) ports
-         new_l = cTernary ((var "levels") `cEq` (mkUInt32 0))
-                          (mkUInt32 0)
-                          ((var "levels") `cSub` (mkUInt32 1))
-         vcd_recurse =
-           [ decl $ (unsigned . int) $ (mkVar "l") `assign` new_l ] ++
-           sub_calls
-         scope_start = [ stmt $ (var "vcd_write_scope_start") `cCall` [var "sim_hdl", var "inst_name"] ]
-         scope_end = [ stmt $ (var "vcd_write_scope_end") `cCall` [var "sim_hdl"] ]
-         vcd_dump_defs_body =
-           block (scope_start ++
-                  num_init ++
-                  clk_def_loop ++
-                  clk_aliases ++
-                  member_calls ++
-                  port_calls ++
-                  prim_calls ++
-                  (if (null sub_calls)
-                   then []
-                   else [ if_cond ((var "levels") `cNe` (mkUInt32 1))
-                                  (block vcd_recurse)
-                                  Nothing
-                        ]) ++
-                  scope_end ++
-                  [ ret (Just (var "num")) ]
-                  )
-         vcd_dump_defs = define (vcdHdrFnProto scope) vcd_dump_defs_body
-
-         -- value dumping functions
-
-         def_name  Nothing  i = aDefIdToC i
-         def_name  (Just x) i = x `cDot` (aUnqualDefIdToString i)
-         port_name Nothing  i = aPortIdToC i
-         port_name (Just x) i = x `cDot` (aUnqualPortIdToString i)
-         vcd_write ct (ty,aid,isPort) =
-           let name        = getIdBaseString aid
-               name_fn     = if isPort then port_name else def_name
-               def         = name_fn Nothing aid
-               backing_def = name_fn (Just (var "backing")) aid
-           in [ stmt $ (var "vcd_write_val") `cCall`
-                         ([var "sim_hdl"] ++ (mkVCDCallArgs ct ty name def))
-              , (stmt backing_def) `assign` def
-              ]
-         vcd_write_x (ty,aid,isPort) =
-           let name_fn = if isPort then port_name else def_name
-               def     = name_fn Nothing aid
-           in  stmt $ (var "vcd_write_x") `cCall`
-                        ([var "sim_hdl"] ++ (mkVCDCallArgs VCDX ty "" def))
-         vcd_write_changed target@(ty,aid,isPort) =
-           let name_fn     = if isPort then port_name else def_name
-               def         = name_fn Nothing aid
-               backing_def = name_fn (Just (var "backing")) aid
-           in [ if_cond (backing_def `cNe` def)
-                        (block (vcd_write VCDChange  target))
-                        Nothing
-              , stmt $ cPreInc (var "num")
-              ]
-         member_calls_xs = map vcd_write_x members
-         member_calls_changed = concatMap vcd_write_changed members
-         member_calls_all = concatMap (vcd_write VCDVal) members
-         port_calls_xs = map vcd_write_x ports
-         port_calls_changed = concatMap vcd_write_changed ports
-         port_calls_all = concatMap (vcd_write VCDVal) ports
-         vcd_defs_proto = vcdDumpFnProto sb scope "vcd_defs" False
-         vcd_defs_body =
-           block [ decl $ (unsigned . int) $
-                                (mkVar "num") `assign` (var "vcd_num")
-                 , if_cond ((var "dt") `cEq` (var "VCD_DUMP_XS"))
-                           (block (member_calls_xs ++ port_calls_xs))
-                           (Just (if_cond ((var "dt") `cEq` (var "VCD_DUMP_CHANGES"))
-                                          (block (member_calls_changed ++ port_calls_changed))
-                                          (Just (block (member_calls_all ++ port_calls_all)))))
-                  ]
-         vcd_prims_proto = vcdDumpFnProto sb scope "vcd_prims" False
-         vcd_prims_body =
-           block [ mkSubCall inst
-                             "dump_VCD"
-                             [ var "dt"
-                             , (var "backing") `cDot` (aUnqualInstIdToString inst)
-                             ]
-                             Nothing
-                 | inst <- prims
-                 ]
-         vcd_submodules_proto = vcdDumpFnProto sb scope "vcd_submodules" True
-         vcd_submodules_body =
-           block [ mkSubCall inst
-                             "dump_VCD"
-                             [ var "dt"
-                             , var "levels"
-                             , (var "backing") `cDot` (aUnqualInstIdToString inst)
-                             ]
-                             Nothing
-                 | inst <- sub_modules
-                 ]
-         vcd_dump_body =
-           block ((if (null members)
-                   then []
-                   else [ stmt $ (var "vcd_defs") `cCall` [var "dt", var "backing"] ])
-                  ++
-                   (if (null prims)
-                    then []
-                    else [ stmt $ (var "vcd_prims") `cCall` [var "dt", var "backing"] ])
-                  ++
-                   (if (null sub_modules)
-                    then []
-                    else [ if_cond ((var "levels") `cNe` (mkUInt32 1))
-                                   (stmt $ (var "vcd_submodules") `cCall` [ var "dt"
-                                                                          , (var "levels") `cSub` (mkUInt32 1)
-                                                                          , var "backing"
-                                                                          ])
-                                   Nothing
-                         ])
-                 )
-         vcd_dump = define (vcdFnProto sb scope) vcd_dump_body
-         vcd_dump_fns = (if (null members)
-                         then []
-                         else [ define vcd_defs_proto vcd_defs_body ])
-                        ++
-                        (if (null prims)
-                         then []
-                         else [ define vcd_prims_proto vcd_prims_body ])
-                        ++
-                        (if (null sub_modules)
-                         then []
-                         else [ define vcd_submodules_proto vcd_submodules_body ])
-         vcds = [vcd_dump_defs, vcd_dump] ++ vcd_dump_fns
-
-     -- -------------------
-     -- Put it all together
-     let fns =  [comment "Constructor" constructor]
-             ++ [comment "Symbol init fns" (blankLines 0)]
-             ++ symbol_init_fns
-             ++ [comment "Rule actions" (blankLines 0)]
-             ++ rules
-             ++ [comment "Methods" (blankLines 0)]
-             ++ methods
-             ++ [comment "Reset routines" (blankLines 0)]
-             ++ resets
-             ++ [comment "Static handles to reset routines" (blankLines 0)]
-             ++ static_resets
-             ++ [comment ("Functions for the parent module " ++
-                          "to register its reset fns") (blankLines 0)]
-             ++ set_rst_fns
-             ++ [comment "Functions to set the elaborated clock id"
-                         (blankLines 0)]
-             ++ set_clk_fns
-             ++ [comment "State dumping routine" state_dump]
-             ++ [comment "VCD dumping routines" (blankLines 0)]
-             ++ vcds
-     return $ intersperse (blankLines 1) fns
+simCCBlockToClassDefinition sb_map wdef_mod_map clk_prop_dom_map sch_map sb = do
+  let (coreConv, splitItems) = simCCBlockToClassDefinitionSplit sb_map wdef_mod_map clk_prop_dom_map sch_map sb
+      scope = Just (pfxMod ++ (sb_name sb))
+  coreFns <- coreConv
+  let fnItems   = [ fn | (_, Left fn) <- splitItems ]
+      fragItems = [ fg | (_, Right fg) <- splitItems ]
+  convFns <- mapM (simFnToCDefinition False scope [] []) fnItems
+  return $ coreFns ++ intersperse (blankLines 1) (convFns ++ fragItems)
 
 -- Generate the schedule function definitions for a SimCCSched.
 -- We do not collect wide temporaries of top modules in schedule because

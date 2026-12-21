@@ -27,6 +27,9 @@ import Control.Concurrent(forkIO)
 import Control.Concurrent.MVar(newEmptyMVar, newMVar, putMVar, takeMVar, readMVar, withMVar)
 import Control.Concurrent.QSem(newQSem, waitQSem, signalQSem)
 import qualified Control.Exception as CE
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Builder as BB
 import qualified Data.Map as M
 import qualified Data.Set as S
@@ -1410,7 +1413,18 @@ genModuleC errh flags dumpnames time0 toplevel abis =
                   hSetBuffering hdl (BlockBuffering (Just 65536))
                   BB.hPutBuilder hdl bldr)
                handleErr
-           -- write CCSyntax Builder directly to file and return the relative file name
+           -- Strip leading /* ... */ header blurb (which contains a timestamp) for content comparison
+           stripHeaderBlurb :: BS.ByteString -> BS.ByteString
+           stripHeaderBlurb bs =
+             let hdrOpen = BS8.pack "/*\n"
+                 hdrClose = BS8.pack "\n */\n"
+             in if hdrOpen `BS.isPrefixOf` bs
+                then let (_, rest) = BS.breakSubstring hdrClose bs
+                     in if BS.null rest then bs else BS.drop (BS.length hdrClose) rest
+                else bs
+           -- write CCSyntax Builder directly to file and return the relative file name.
+           -- Skips overwriting if an existing file has byte-identical body (preserving mtime
+           -- for fast incremental clang++/make re-links).
            writeFileCBuilder :: String -> BB.Builder -> IO String
            writeFileCBuilder name fileBuilder = do
              t_start <- getNow
@@ -1418,7 +1432,17 @@ genModuleC errh flags dumpnames time0 toplevel abis =
              encoded_name <- mkEncodedName name
              let full_name = getFullFilePath encoded_name
                  rel_name = getRelativeFilePath encoded_name
-             writeBuilderCatch full_name (blurbBuilder `mappend` fileBuilder)
+             exists <- doesFileExist full_name
+             if exists
+               then do
+                 let newBody = BB.toLazyByteString fileBuilder
+                 mOld <- CE.try (BS.readFile full_name) :: IO (Either CE.IOException BS.ByteString)
+                 case mOld of
+                   Right oldBytes | BL.fromStrict (stripHeaderBlurb oldBytes) == newBody ->
+                     return ()
+                   _ ->
+                     writeBuilderCatch full_name (blurbBuilder `mappend` BB.lazyByteString newBody)
+               else writeBuilderCatch full_name (blurbBuilder `mappend` fileBuilder)
              withMVar logLock $ \_ -> do
                _ <- dumpStr errh flags t_start DFwriteC dumpnames name
                return ()
