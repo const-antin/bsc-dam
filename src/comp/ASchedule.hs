@@ -82,7 +82,7 @@ import AScheduleInfo
 import RSchedule(rSchedule, RAT)
 import DisjointTest(DisjointTestState, initDisjointTestState,
                     checkDisjointExprWithCtx,
-                    checkDisjointExprWithCtxInfo,
+                    checkDisjointExprWithCtxBatch,
                     RuleDisjointTest, genDisjointSet)
 import DOT
 import PreIds(idErrorTask)
@@ -4490,29 +4490,25 @@ verifySafeRuleActions flags userDefs rulePCConflictUseMap dtstate = do
 verifyDisjointActions :: DisjointTestState -> [(UniqueUse,UniqueUse,a,AExpr)] ->
                          IO ([(UniqueUse,UniqueUse,a,AExpr,Bool)], DisjointTestState)
 verifyDisjointActions dtstate0 uses = do
-    -- Two-level canonical memoization:
-    -- 1) exprDisjointSet: context-free disjoint (min c1 c2, max c1 c2) reused across ALL rules
-    -- 2) ctxCache: per-rule (rp, min c1 c2, max c1 c2) reused across multiple conflicting calls in one rule
-    let checkOne (ress, dts, exprDisj, ctxCache) (u1,u2,r,rp) = do
-          let c1 = extractCondition u1
-              c2 = extractCondition u2
-              pairKey = if c1 <= c2 then (c1, c2) else (c2, c1)
-          if S.member pairKey exprDisj
-            then return ((u1,u2,r,rp,False):ress, dts, exprDisj, ctxCache)
-            else let ctxKey = (rp, pairKey)
-                 in case M.lookup ctxKey ctxCache of
-                      Just ov -> return ((u1,u2,r,rp,ov):ress, dts, exprDisj, ctxCache)
-                      Nothing -> do
-                        (res, ctxFreeDisj, dts') <- checkDisjointExprWithCtxInfo dts rp rp c1 c2
-                        let ov = case res of
-                                   Nothing -> True
-                                   Just b  -> not b
-                            exprDisj' = if ctxFreeDisj then S.insert pairKey exprDisj else exprDisj
-                            ctxCache' = M.insert ctxKey ov ctxCache
-                        return ((u1,u2,r,rp,ov):ress, dts', exprDisj', ctxCache')
-    --
-    (results', dtstate1, _, _) <- foldM checkOne ([], dtstate0, S.empty, M.empty) uses
-    let results = reverse results'
+    -- Deduplicate queries by canonical (rp, min c1 c2, max c1 c2), then solve all
+    -- unique queries via checkDisjointExprWithCtxBatch (pure-Haskell fast paths +
+    -- process-parallel Yices workers on large unresolved batches).
+    let canonKey rp c1 c2 = if c1 <= c2 then (rp, c1, c2) else (rp, c2, c1)
+        collectUnique (keyToIdx, revQueries, nxt) (u1, u2, _, rp) =
+            let k = canonKey rp (extractCondition u1) (extractCondition u2)
+            in case M.lookup k keyToIdx of
+                 Just _  -> (keyToIdx, revQueries, nxt)
+                 Nothing -> (M.insert k nxt keyToIdx, k : revQueries, nxt + 1)
+        (keyToIdxMap, revUniqueQs, _) = foldl' collectUnique (M.empty, [], 0 :: Int) uses
+        uniqueQs = reverse revUniqueQs
+    (batchRes, dtstate1) <- checkDisjointExprWithCtxBatch dtstate0 uniqueQs
+    let resByIdx = IM.fromList (zip [0 :: Int ..] (map (\r -> case r of { Just True -> False; _ -> True }) batchRes))
+        results = [ (u1, u2, r, rp, ov)
+                  | (u1, u2, r, rp) <- uses
+                  , let k = canonKey rp (extractCondition u1) (extractCondition u2)
+                  , let idx = M.findWithDefault 0 k keyToIdxMap
+                  , let ov = IM.findWithDefault True idx resByIdx
+                  ]
 
     when (trace_disjoint_tests)
          (mapM_ (\ (u1,u2,r,rp,rs) ->

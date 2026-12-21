@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP, ScopedTypeVariables #-}
 module DisjointTest(
                     DisjointTestState,
                     initDisjointTestState,
@@ -5,6 +6,7 @@ module DisjointTest(
                     checkDisjointExpr,
                     checkDisjointExprWithCtx,
                     checkDisjointExprWithCtxInfo,
+                    checkDisjointExprWithCtxBatch,
                     genDisjointSet,
                     RuleDisjointTest
                    ) where
@@ -13,9 +15,22 @@ import qualified Data.Set as S
 import qualified Data.Map.Strict as M
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BSC
 import Control.Monad(foldM)
 import Data.Bits(shiftR, shiftL, (.&.))
 import Data.List (foldl', genericIndex)
+import System.Environment(lookupEnv)
+import Text.Read(readMaybe)
+#if !defined(mingw32_HOST_OS)
+import Control.Concurrent(forkIO, newEmptyMVar, putMVar, takeMVar)
+import Control.Exception(SomeException, catch)
+import GHC.Conc(getNumCapabilities, getNumProcessors)
+import System.Exit(ExitCode(..))
+import System.IO(hClose, hFlush)
+import System.Posix.IO(createPipe, closeFd, fdToHandle)
+import System.Posix.Process(forkProcess, getProcessStatus, exitImmediately, ProcessStatus(..))
+#endif
 
 import Error(ErrorHandle, internalError)
 import Pretty
@@ -36,7 +51,7 @@ import qualified AExpr2STP as STP
          (SState, initSState, addADefToSState,
           checkDisjointRulePair, checkDisjointExpr)
 import qualified AExpr2Yices as Yices
-         (YState, initYState, addADefToYState,
+         (YState, initYState, addADefToYState, freshYStateForFork,
           checkDisjointRulePair, checkDisjointExpr)
 
 -- -------------------------
@@ -185,6 +200,169 @@ checkDisjointExprWithCtxInfo dts ctx1 ctx2 e1 e2
                           (res2, dts'') <- checkDisjointExprRaw dts' e1' e2'
                           return (res2, False, dts'')
 
+-- Determine worker count for process-parallel Yices evaluation.
+-- Only enabled on Unix when GHC RTS has 1 capability (-N1, default for bsc -u)
+-- so forkProcess is 100% safe and deadlock-free.
+getParYicesWorkers :: Int -> IO Int
+getParYicesWorkers nItems
+  | nItems < 256 = return 1
+  | otherwise = do
+#if !defined(mingw32_HOST_OS)
+      caps <- getNumCapabilities
+      if caps /= 1
+        then return 1
+        else do
+          mEnv <- lookupEnv "BSC_PAR_YICES"
+          procs <- getNumProcessors
+          let req = case mEnv of
+                      Just "0"     -> 1
+                      Just "false" -> 1
+                      Just s       -> maybe (min 16 procs) (max 1 . min 32) (readMaybe s)
+                      Nothing      -> min 16 procs
+          return (min req (max 1 (nItems `div` 128)))
+#else
+      return 1
+#endif
+
+-- Split a list into k roughly-equal contiguous chunks (preserving locality).
+splitContiguous :: Int -> [a] -> [[a]]
+splitContiguous k xs
+  | k <= 1 || null xs = [xs]
+  | otherwise =
+      let n = length xs
+          (q, r) = n `quotRem` k
+          go _ [] = []
+          go idx ys =
+              let sz = q + (if idx < r then 1 else 0)
+                  (h, t) = splitAt sz ys
+              in h : go (idx + 1) t
+      in filter (not . null) (go 0 xs)
+
+-- Run independent worker computations in forked child processes over OS pipes.
+-- Returns Nothing if unavailable or if any child fails (triggering clean sequential fallback).
+forkParChunks :: [[a]] -> ([a] -> IO BS.ByteString) -> IO (Maybe [BS.ByteString])
+#if !defined(mingw32_HOST_OS)
+forkParChunks chunks work = do
+    let spawnOne chunk = do
+          (rdFd, wrFd) <- createPipe
+          pid <- forkProcess $ do
+            closeFd rdFd
+            wrH <- fdToHandle wrFd
+            (do bs <- work chunk
+                BS.hPut wrH bs
+                hFlush wrH
+                hClose wrH
+                exitImmediately ExitSuccess)
+              `catch` (\(_ :: SomeException) -> exitImmediately (ExitFailure 1))
+          closeFd wrFd
+          rdH <- fdToHandle rdFd
+          mv <- newEmptyMVar
+          _ <- forkIO $ do
+            bs <- BS.hGetContents rdH
+            hClose rdH
+            putMVar mv bs
+          return (pid, mv)
+    spawned <- mapM spawnOne chunks
+    results <- mapM (takeMVar . snd) spawned
+    statuses <- mapM (\(pid, _) -> getProcessStatus True False pid) spawned
+    let allOk = all (\st -> st == Just (Exited ExitSuccess)) statuses
+    if allOk then return (Just results) else return Nothing
+#else
+forkParChunks _ _ = return Nothing
+#endif
+
+-- Batch-check [(rp, c1, c2)] queries (used by verifyDisjointActions).
+-- Runs pure-Haskell fast paths first, then shards unresolved Yices queries across
+-- forked worker processes (each with a fresh isolated Yices context) when large.
+checkDisjointExprWithCtxBatch ::
+    DisjointTestState -> [(AExpr, AExpr, AExpr)] ->
+    IO ([Maybe Bool], DisjointTestState)
+checkDisjointExprWithCtxBatch dts0 queries = do
+    let meta = getMeta dts0
+        indexed = zip [(0 :: Int)..] queries
+        classify (resolved, unres) (idx, (rp, c1, c2))
+          | isTrue c1 && isTrue c2 =
+              case fastCheckDisjointExprs meta rp rp of
+                Just b  -> (IM.insert idx (Just b) resolved, unres)
+                Nothing -> (resolved, (idx, rp, rp, rp, Just False) : unres)
+          | isTrue rp =
+              case fastCheckDisjointExprs meta c1 c2 of
+                Just b  -> (IM.insert idx (Just b) resolved, unres)
+                Nothing -> (resolved, (idx, rp, c1, c2, Nothing) : unres)
+          | otherwise =
+              let fast12 = fastCheckDisjointExprs meta c1 c2
+              in case fast12 of
+                   Just True -> (IM.insert idx (Just True) resolved, unres)
+                   _ ->
+                     let e1' = aAnd rp c1
+                         e2' = aAnd rp c2
+                     in case fastCheckDisjointExprs meta e1' e2' of
+                          Just b  -> (IM.insert idx (Just b) resolved, unres)
+                          Nothing -> (resolved, (idx, rp, c1, c2, fast12) : unres)
+        (resolved0, unresRev) = foldl' classify (IM.empty, []) indexed
+        unres = reverse unresRev
+
+        solveOneYices ys (idx, rp, c1, c2, fast12) =
+            let e1' = if isTrue rp then c1 else aAnd rp c1
+                e2' = if isTrue rp then c2 else aAnd rp c2
+            in if isTrue rp || c1 == c2 || fast12 == Just False
+               then do
+                 (res, ys') <- Yices.checkDisjointExpr ys e1' e2'
+                 return ((idx, res), ys')
+               else do
+                 (res1, ys1) <- Yices.checkDisjointExpr ys c1 c2
+                 case res1 of
+                   Just True -> return ((idx, res1), ys1)
+                   _ -> do
+                     (res2, ys2) <- Yices.checkDisjointExpr ys1 e1' e2'
+                     return ((idx, res2), ys2)
+
+        encodeRes Nothing      = '0'
+        encodeRes (Just False) = '1'
+        encodeRes (Just True)  = '2'
+        decodeRes '1' = Just False
+        decodeRes '2' = Just True
+        decodeRes _   = Nothing
+
+    workers <- getParYicesWorkers (length unres)
+    case (dts0, workers >= 2) of
+      (DTS_Yices _ ystate0, True) -> do
+          let chunks = splitContiguous workers unres
+              runChunk chunk = do
+                ys0 <- Yices.freshYStateForFork ystate0
+                let go acc _ [] = return (reverse acc)
+                    go acc ys (q:qs) = do
+                      ((idx, r), ys') <- solveOneYices ys q
+                      go (BSC.pack (show idx ++ ":" ++ [encodeRes r] ++ "\n") : acc) ys' qs
+                linesBs <- go [] ys0 chunk
+                return (BS.concat linesBs)
+          mRes <- forkParChunks chunks runChunk
+          case mRes of
+            Just bss -> do
+                let parseLine m ln =
+                      case BSC.break (== ':') ln of
+                        (kBs, vBs) | not (BS.null vBs) ->
+                          case BSC.readInt kBs of
+                            Just (idx, _) ->
+                              let c = BSC.index vBs 1
+                              in IM.insert idx (decodeRes c) m
+                            Nothing -> m
+                        _ -> m
+                    resolved1 = foldl' (\m bs -> foldl' parseLine m (BSC.lines bs)) resolved0 bss
+                    out = [ IM.findWithDefault Nothing idx resolved1 | (idx, _) <- indexed ]
+                return (out, dts0)
+            Nothing -> runSeq resolved0 unres
+      _ -> runSeq resolved0 unres
+  where
+    runSeq resolved0 unres = do
+        let step (m, st) (idx, rp, c1, c2, _) = do
+              (r, st') <- checkDisjointExprWithCtx st rp rp c1 c2
+              return (IM.insert idx r m, st')
+        (resolved1, dts1) <- foldM step (resolved0, dts0) unres
+        let out = [ IM.findWithDefault Nothing idx resolved1
+                  | idx <- [0 .. length queries - 1] ]
+        return (out, dts1)
+
 -- -------------------------
 
 genDisjointSet :: DisjointTestState -> [ARuleId] -> [ASchedulePragma] ->
@@ -212,22 +390,62 @@ genDisjointSet dt_state ruleNames pragmas = do
 
       -- Step 2: Determine individual rule satisfiability for rules that are not
       -- trivially SAT (all-pinned consistent) and not trivially UNSAT.
-      checkOneRuleSat (unsatSet, unknownSet, st) i =
-          let rf = lookupFact i
-          in  if rfTrivUnsat rf
-              then return (IS.insert i unsatSet, unknownSet, st)
-              else if rfAllPinned rf || IS.null (rfSupport rf)
-                   then return (unsatSet, unknownSet, st)
-                   else do
-                     let r = ruleVec IM.! i
-                     (res, st') <- checkDisjointRulePair st (r, r)
-                     case res of
-                       Just True  -> return (IS.insert i unsatSet, unknownSet, st')
-                       Just False -> return (unsatSet, unknownSet, st')
-                       Nothing    -> return (unsatSet, IS.insert i unknownSet, st')
+      (trivUnsatRules, satCheckIdsRev) =
+          foldl' (\(uSet, chk) i ->
+                    let rf = lookupFact i
+                    in if rfTrivUnsat rf
+                       then (IS.insert i uSet, chk)
+                       else if rfAllPinned rf || IS.null (rfSupport rf)
+                            then (uSet, chk)
+                            else (uSet, i : chk))
+                 (IS.empty, [])
+                 [0 .. numRules - 1]
+      satCheckIds = reverse satCheckIdsRev
+      checkOneRuleSatSeq (unsatSet, unknownSet, st) i = do
+          let r = ruleVec IM.! i
+          (res, st') <- checkDisjointRulePair st (r, r)
+          case res of
+            Just True  -> return (IS.insert i unsatSet, unknownSet, st')
+            Just False -> return (unsatSet, unknownSet, st')
+            Nothing    -> return (unsatSet, IS.insert i unknownSet, st')
 
+  satWorkers <- getParYicesWorkers (length satCheckIds)
   (unsatRules, unknownRules, dt_state1) <-
-      foldM checkOneRuleSat (IS.empty, IS.empty, dt_state) [0 .. numRules - 1]
+      case (dt_state, satWorkers >= 2) of
+        (DTS_Yices _ ystate0, True) -> do
+            let chunks = splitContiguous satWorkers satCheckIds
+                runSatChunk chunk = do
+                  ys0 <- Yices.freshYStateForFork ystate0
+                  let go acc _ [] = return (reverse acc)
+                      go acc ys (i:is) = do
+                        let r = ruleVec IM.! i
+                        (res, ys') <- Yices.checkDisjointRulePair ys (r, r)
+                        let acc' = case res of
+                                     Just True  -> BSC.pack (show i ++ ":1\n") : acc
+                                     Nothing    -> BSC.pack (show i ++ ":2\n") : acc
+                                     Just False -> acc
+                        go acc' ys' is
+                  linesBs <- go [] ys0 chunk
+                  return (BS.concat linesBs)
+            mRes <- forkParChunks chunks runSatChunk
+            case mRes of
+              Just bss -> do
+                  let parseLine (uS, unkS) ln =
+                        case BSC.break (== ':') ln of
+                          (kBs, vBs) | BS.length vBs >= 2 ->
+                            case BSC.readInt kBs of
+                              Just (i, _) ->
+                                case BSC.index vBs 1 of
+                                  '1' -> (IS.insert i uS, unkS)
+                                  '2' -> (uS, IS.insert i unkS)
+                                  _   -> (uS, unkS)
+                              Nothing -> (uS, unkS)
+                          _ -> (uS, unkS)
+                      (uS', unkS') = foldl' (\acc bs -> foldl' parseLine acc (BSC.lines bs))
+                                            (trivUnsatRules, IS.empty) bss
+                  return (uS', unkS', dt_state)
+              Nothing -> foldM checkOneRuleSatSeq (trivUnsatRules, IS.empty, dt_state) satCheckIds
+        _ -> foldM checkOneRuleSatSeq (trivUnsatRules, IS.empty, dt_state) satCheckIds
 
   -- Step 3: Build inverted indices over interned ASupport leaf IDs.
   --   * allByLeaf:    leafId -> rules whose full support contains leafId
@@ -429,25 +647,69 @@ genDisjointSet dt_state ruleNames pragmas = do
           || (not (null (rfOrs rf1)) && any (`orContradictsFact` rf2) (rfOrs rf1))
           || (not (null (rfOrs rf2)) && any (`orContradictsFact` rf1) (rfOrs rf2))
 
-      checkCandPair (rset, st) (i, j) =
-          let r1 = ruleVec IM.! i
-              r2 = ruleVec IM.! j
-          in  if S.member (r1, r2) rset
-              then return (rset, st)
-              else let rf1 = lookupFact i
-                       rf2 = lookupFact j
-                   in  if syntacticDisjointRules rf1 rf2
-                       then return (S.insert (r1, r2) (S.insert (r2, r1) rset), st)
-                       else do
-                         (res, st') <- checkDisjointRulePair st (r1, r2)
-                         let rset' = case res of
-                                       Just True -> S.insert (r1, r2) (S.insert (r2, r1) rset)
-                                       _         -> rset
-                         return (rset', st')
-
       candPairs = [ (i, j) | (i, js) <- IM.toList candMap, j <- IS.toList js ]
 
-  (rsetFinal, dt_state2) <- foldM checkCandPair (rset2, dt_state1) candPairs
+      -- Pre-filter candPairs in pure Haskell (skip already-known & syntactic disjoints)
+      -- before dispatching only the remaining Yices-only pairs.
+      (rset3, yicesPairsRev) =
+          foldl' (\(rset, yps) (i, j) ->
+                    let r1 = ruleVec IM.! i
+                        r2 = ruleVec IM.! j
+                    in if S.member (r1, r2) rset
+                       then (rset, yps)
+                       else let rf1 = lookupFact i
+                                rf2 = lookupFact j
+                            in if syntacticDisjointRules rf1 rf2
+                               then (S.insert (r1, r2) (S.insert (r2, r1) rset), yps)
+                               else (rset, (i, j) : yps))
+                 (rset2, [])
+                 candPairs
+      yicesPairs = reverse yicesPairsRev
+
+      checkYicesPairSeq (rset, st) (i, j) = do
+          let r1 = ruleVec IM.! i
+              r2 = ruleVec IM.! j
+          (res, st') <- checkDisjointRulePair st (r1, r2)
+          let rset' = case res of
+                        Just True -> S.insert (r1, r2) (S.insert (r2, r1) rset)
+                        _         -> rset
+          return (rset', st')
+
+  pairWorkers <- getParYicesWorkers (length yicesPairs)
+  (rsetFinal, dt_state2) <-
+      case (dt_state1, pairWorkers >= 2) of
+        (DTS_Yices _ ystate1, True) -> do
+            let chunks = splitContiguous pairWorkers yicesPairs
+                runPairChunk chunk = do
+                  ys0 <- Yices.freshYStateForFork ystate1
+                  let go acc _ [] = return (reverse acc)
+                      go acc ys ((i, j):ps) = do
+                        let r1 = ruleVec IM.! i
+                            r2 = ruleVec IM.! j
+                        (res, ys') <- Yices.checkDisjointRulePair ys (r1, r2)
+                        let acc' = case res of
+                                     Just True -> BSC.pack (show i ++ " " ++ show j ++ "\n") : acc
+                                     _         -> acc
+                        go acc' ys' ps
+                  linesBs <- go [] ys0 chunk
+                  return (BS.concat linesBs)
+            mRes <- forkParChunks chunks runPairChunk
+            case mRes of
+              Just bss -> do
+                  let parsePair s ln =
+                        case BSC.readInt ln of
+                          Just (i, rest) ->
+                            case BSC.readInt (BSC.drop 1 rest) of
+                              Just (j, _) ->
+                                let r1 = ruleVec IM.! i
+                                    r2 = ruleVec IM.! j
+                                in S.insert (r1, r2) (S.insert (r2, r1) s)
+                              Nothing -> s
+                          Nothing -> s
+                      rsetOut = foldl' (\s bs -> foldl' parsePair s (BSC.lines bs)) rset3 bss
+                  return (rsetOut, dt_state1)
+              Nothing -> foldM checkYicesPairSeq (rset3, dt_state1) yicesPairs
+        _ -> foldM checkYicesPairSeq (rset3, dt_state1) yicesPairs
   return (rsetFinal, dt_state2)
 
 

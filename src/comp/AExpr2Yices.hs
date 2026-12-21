@@ -2,6 +2,7 @@ module AExpr2Yices(
        YState,
        initYState,
        addADefToYState,
+       freshYStateForFork,
 
        checkDisjointExpr,
        checkDisjointRulePair,
@@ -77,6 +78,20 @@ addADefToYState s ds = do
   let defmap  = defMap s
       defmap' = map_insertMany [(id, d) | d@(ADef id _ _ _) <- ds] defmap
   return (s { defMap = defmap' })
+
+-- Create an isolated fresh Yices context inside a forked child process,
+-- reusing the read-only defMap/ruleMap/stateMap via OS copy-on-write.
+freshYStateForFork :: YState -> IO YState
+freshYStateForFork s = do
+  ctx <- Y.mkContext
+  return (s { context = ctx
+            , proofMap = M.empty
+            , yExprPairProofMap = M.empty
+            , defYExprMap = M.empty
+            , portYExprMap = M.empty
+            , expYExprMap = M.empty
+            , ruleYExprMap = M.empty
+            })
 
 withTraceTest :: PPrint a => YM a -> YM a
 withTraceTest m =
