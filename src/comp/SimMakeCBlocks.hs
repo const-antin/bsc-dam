@@ -302,6 +302,31 @@ simMakeCBlocks flags sim_system =
                            in isPrimitiveModule cm || M.findWithDefault False cm par_safe_map)
                   (M.elems (sp_state_instances p))
       par_safe_mods = M.keysSet (M.filter id par_safe_map)
+      noinlinePure p =
+          all (\(_, nm) -> case M.lookup nm pkg_by_name_all of
+                             Just np -> not (pkgHasImpure isDirtyImpureAct np)
+                             Nothing -> False)
+              (sp_noinline_instances p)
+      -- Pure state-driven subtrees (including non-modularized small child wrappers
+      -- whose rules/ticks are inlined into their parent) safe inside a dirty-eligible parent.
+      dirty_pure_map = M.fromList
+          [ (m_name, isDirtyPure m_name p)
+          | p <- pkgs
+          , let m_name = getModuleName p
+          ]
+        where
+          isDirtyPure m_name p =
+              let childOk avi =
+                      let cm = getVNameString (vName (avi_vmi avi))
+                      in if isPrimitiveModule cm
+                         then S.member cm pureStatefulPrims
+                         else M.findWithDefault False cm dirty_pure_map
+              in length (sp_clock_domains p) <= 1 &&
+                 null (sp_gate_map p) &&
+                 not (any (\m -> isAlwaysEn (sp_pps p) (aif_name m)) (sp_interface p)) &&
+                 noinlinePure p &&
+                 not (pkgHasImpure isDirtyImpureAct p) &&
+                 all childOk (M.elems (sp_state_instances p))
       dirty_eligible_map = M.fromList
           [ (m_name, isDirtyElig m_name p)
           | p <- pkgs
@@ -310,28 +335,11 @@ simMakeCBlocks flags sim_system =
         where
           isDirtyElig m_name p =
               let segs = M.findWithDefault [] m_name (ssys_mod_segments sim_system)
-                  seg_exec_ids = S.fromList
-                      [ rid
-                      | seg <- segs
-                      , Exec rid <- sms_nodes seg
-                      , null (getIdQualString rid)
-                      , not (isModSegId rid)
-                      ]
-                  childOk avi =
-                      let cm = getVNameString (vName (avi_vmi avi))
-                      in if isPrimitiveModule cm
-                         then S.member cm pureStatefulPrims
-                         else M.findWithDefault False cm dirty_eligible_map
               in useDirtySkip &&
                  m_name /= top_mod_name &&
                  not (null segs) &&
                  length (sp_clock_domains p) == 1 &&
-                 null (sp_gate_map p) &&
-                 not (any (\m -> isAlwaysEn (sp_pps p) (aif_name m)) (sp_interface p)) &&
-                 null (sp_noinline_instances p) &&
-                 not (pkgHasImpure isDirtyImpureAct p) &&
-                 all (\r -> aRuleName r `S.member` seg_exec_ids) (sp_rules p) &&
-                 all childOk (M.elems (sp_state_instances p))
+                 M.findWithDefault False m_name dirty_pure_map
       dirty_eligible = M.keysSet (M.filter id dirty_eligible_map)
 
       -- ----------
@@ -507,8 +515,22 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
 
       -- ----------
       -- rule functions (parallelized for large modules + O(R) grouping instead of O(R^2) unionsWith)
+      -- For dirty-eligible modules with promoted boundary rules (executed outside step_seg_k),
+      -- set DEF___bsc_dirty = 3 inside the promoted rule body so the module wakes immediately.
+      seg_exec_id_set =
+          if not is_dirty_eligible then S.empty
+          else S.fromList
+                 [ rid
+                 | seg <- mod_segs
+                 , Exec rid <- sms_nodes seg
+                 , null (getIdQualString rid)
+                 , not (isModSegId rid)
+                 ]
       cvtRuleItem r =
-          (wpClockDomain (arule_wprops r), (aRuleName r, cvtARule modId def_map method_order_map reset_list r))
+          let rid = aRuleName r
+              isPromoted = is_dirty_eligible && S.notMember rid seg_exec_id_set
+          in (wpClockDomain (arule_wprops r),
+              (rid, cvtARule isPromoted modId def_map method_order_map reset_list r))
       rule_pairs =
           let n = length rules
           in if n < 256
@@ -631,8 +653,8 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                               [dirtyRef, ASInt dummy_id (ATBit 32) (ilDec 0), ASInt dummy_id (ATBit 32) (ilDec 0)]
                 dirtyEq0  = APrim dummy_id aTBool PrimEQ [dirtyRef, dirtyVal0]
                 dirtyShift = SFSAssign False dirtyFlagId
-                               (APrim dummy_id dirtyFlagType PrimSRL
-                                  [dirtyRef, ASInt dummy_id (ATBit 32) (ilDec 1)])
+                               (APrim dummy_id aTBool PrimExtract
+                                  [dirtyRef, ASInt dummy_id (ATBit 32) (ilDec 1), ASInt dummy_id (ATBit 32) (ilDec 1)])
                 dirtyMarkBit1 = SFSAssign False dirtyFlagId
                                   (APrim dummy_id dirtyFlagType PrimOr [dirtyRef, dirtyVal2])
                 mkSegFn seg =
@@ -870,16 +892,19 @@ cvtActions modId rId def_map method_order_map other_defs acts reset_ids =
   in ordered_stmts
 
 -- Convert a rule body into a SimCCFn
-cvtARule :: Id -> DefMap -> MethodOrderMap -> [(ResetId, AReset)] ->
+cvtARule :: Bool -> Id -> DefMap -> MethodOrderMap -> [(ResetId, AReset)] ->
             ARule -> SimCCFn
-cvtARule modId def_map method_order_map reset_list
+cvtARule markDirty modId def_map method_order_map reset_list
          (ARule rId _ _ wp _ acts _ _) =
   let name = getIdBaseString rId
       args = []
       reset_ids = map (ae_objid . areset_wire)
                       (mapMaybe (\n -> lookup n reset_list) (wpResets wp))
-      body = cvtActions modId rId
-                 def_map method_order_map S.empty acts reset_ids
+      body0 = cvtActions modId rId
+                  def_map method_order_map S.empty acts reset_ids
+      body = if markDirty
+             then SFSAssign False dirtyFlagId (ASInt dummy_id dirtyFlagType (ilDec 3)) : body0
+             else body0
   in SimCCFn name args Nothing body
 
 -- Convert an interface method body into a SimCCFn
