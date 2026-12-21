@@ -15,7 +15,6 @@ import qualified Data.IntSet as IS
 import Control.Monad(foldM)
 import Data.List (foldl', genericIndex)
 
-
 import Error(ErrorHandle, internalError)
 import Pretty
 import PPrint(PPrint(..), ppReadable)
@@ -23,7 +22,7 @@ import PPrint(PPrint(..), ppReadable)
 import Flags
 import ASyntax
 import ASyntaxUtil(AExprs(..), aAnd)
-import Prim(PrimOp(PrimBAnd, PrimBNot, PrimEQ))
+import Prim(PrimOp(PrimBAnd, PrimBNot, PrimEQ, PrimExtract))
 import IntLit(IntLit(..))
 import Pragma
 
@@ -43,22 +42,24 @@ type RuleDisjointTest = ARuleId -> ARuleId -> Bool
 
 -- Precomputed per-rule structural facts for exact support factoring and
 -- syntactic disjointness pre-filtering.
+-- Support leaves are interned to dense Int IDs for fast IntSet operations.
 data RuleFact = RuleFact
-    { rfSupport     :: !(S.Set ASupport)
-    , rfPinned      :: !(M.Map ASupport Integer)
-    , rfFreeSupport :: !(S.Set ASupport)
+    { rfSupport     :: !IS.IntSet
+    , rfPinned      :: !(IM.IntMap Integer)
+    , rfFreeSupport :: !IS.IntSet
     , rfPosDefs     :: !(S.Set AId)
     , rfNegDefs     :: !(S.Set AId)
     , rfExprEqs     :: !(M.Map AExpr Integer)
     , rfTrivUnsat   :: !Bool
-    , rfAllPinned   :: !Bool  -- True iff every conjunct was a pure 0-ary leaf pin
+    , rfAllPinned   :: !Bool  -- True iff every conjunct was a pure non-overlapping 0-ary leaf/slice pin
     }
 
 data DisjointMeta = DisjointMeta
-    { dmSupportMap :: !DSupportMap
-    , dmRuleFacts  :: !(M.Map ARuleId RuleFact)
+    { dmRuleFacts  :: !(M.Map ARuleId RuleFact)
     , dmIdToDef    :: !(M.Map AId ADef)
     , dmPortMap    :: !(M.Map AId VModInfo)
+    , dmLeafToInt  :: !(M.Map ASupport Int)
+    , dmIntToLeaf  :: !(IM.IntMap ASupport)
     }
 
 -- A single data type for either of the disjoint-testing state
@@ -98,7 +99,7 @@ addADefToDisjointTestState (DTS_STP meta stp_state) ds = do
 -- Fast syntactic disjointness / satisfiability check for arbitrary AExpr pairs.
 -- Returns:
 --   Just True  -> provably disjoint (UNSAT)
---   Just False -> provably non-disjoint (SAT: all conjuncts are consistent 0-ary leaf pins)
+--   Just False -> provably non-disjoint (SAT: all conjuncts are consistent non-overlapping pins)
 --   Nothing    -> inconclusive, fall back to SMT solver
 fastCheckDisjointExprs :: DisjointMeta -> AExpr -> AExpr -> Maybe Bool
 fastCheckDisjointExprs meta e1 e2
@@ -106,11 +107,11 @@ fastCheckDisjointExprs meta e1 e2
   | isTrue e1 && isTrue e2   = Just False
   | isDirectNeg e1 e2        = Just True
   | otherwise =
-      let (_, _, _, _, unsat, allPin, _) =
+      let (pin, _, _, _, unsat, allPin, _) =
               collectLeafFacts (dmIdToDef meta) (dmPortMap meta) [e1, e2]
       in  if unsat
           then Just True
-          else if allPin
+          else if allPin && noCrossSliceOverlap pin
                then Just False
                else Nothing
   where
@@ -153,6 +154,7 @@ genDisjointSet :: DisjointTestState -> [ARuleId] -> [ASchedulePragma] ->
 genDisjointSet dt_state ruleNames pragmas = do
   let meta = getMeta dt_state
       rfMap = dmRuleFacts meta
+      intToLeaf = dmIntToLeaf meta
       ruleVec = IM.fromList (zip [0..] ruleNames)
       ruleIdxMap = M.fromList (zip ruleNames [0..])
       numRules = IM.size ruleVec
@@ -172,12 +174,11 @@ genDisjointSet dt_state ruleNames pragmas = do
 
       -- Step 2: Determine individual rule satisfiability for rules that are not
       -- trivially SAT (all-pinned consistent) and not trivially UNSAT.
-      -- A rule with rfAllPinned == True && not rfTrivUnsat is guaranteed SAT.
       checkOneRuleSat (unsatSet, unknownSet, st) i =
           let rf = lookupFact i
           in  if rfTrivUnsat rf
               then return (IS.insert i unsatSet, unknownSet, st)
-              else if rfAllPinned rf || S.null (rfSupport rf)
+              else if rfAllPinned rf || IS.null (rfSupport rf)
                    then return (unsatSet, unknownSet, st)
                    else do
                      let r = ruleVec IM.! i
@@ -190,33 +191,60 @@ genDisjointSet dt_state ruleNames pragmas = do
   (unsatRules, unknownRules, dt_state1) <-
       foldM checkOneRuleSat (IS.empty, IS.empty, dt_state) [0 .. numRules - 1]
 
-  -- Step 3: Build inverted indices over ASupport leaves.
-  --   * allByLeaf:    leaf -> rules whose full support contains leaf (only used for unsat/unknown rules)
-  --   * freeByLeaf:   leaf -> SAT rules with leaf in rfFreeSupport
-  --   * pinnedByLeaf: leaf -> Map Integer [Int] (SAT rules pinning leaf == val)
+  -- Step 3: Build inverted indices over interned ASupport leaf IDs.
+  --   * allByLeaf:    leafId -> rules whose full support contains leafId
+  --   * freeByLeaf:   leafId -> SAT rules with leafId in rfFreeSupport
+  --   * pinnedByLeaf: leafId -> Map Integer [Int] (SAT rules pinning leafId == val)
   let addRuleToIdx (freeMap, pinMap, allMap) i =
           let rf = lookupFact i
-              allMap' = if IS.null unsatRules && IS.null unknownRules
-                        then allMap
-                        else S.foldl' (\m l -> M.insertWith (++) l [i] m) allMap (rfSupport rf)
+              allMap' = IS.foldl' (\m l -> IM.insertWith (++) l [i] m) allMap (rfSupport rf)
           in  if IS.member i unsatRules || IS.member i unknownRules
               then (freeMap, pinMap, allMap')
-              else let freeMap' = S.foldl' (\m l -> M.insertWith (++) l [i] m) freeMap (rfFreeSupport rf)
-                       pinMap'  = M.foldlWithKey'
-                                    (\m l v -> M.insertWith (M.unionWith (++)) l (M.singleton v [i]) m)
+              else let freeMap' = IS.foldl' (\m l -> IM.insertWith (++) l [i] m) freeMap (rfFreeSupport rf)
+                       pinMap'  = IM.foldlWithKey'
+                                    (\m l v -> IM.insertWith (M.unionWith (++)) l (M.singleton v [i]) m)
                                     pinMap (rfPinned rf)
                    in  (freeMap', pinMap', allMap')
 
       (freeByLeaf, pinnedByLeaf, allByLeaf) =
-          foldl' addRuleToIdx (M.empty, M.empty, M.empty) [0 .. numRules - 1]
+          foldl' addRuleToIdx (IM.empty, IM.empty, IM.empty) [0 .. numRules - 1]
 
-      -- Step 4a: Pairs from definitely UNSAT rules (any rule sharing any support leaf with an UNSAT rule
-      -- is immediately disjoint, matching original supportIntersects + SAT behavior).
+      -- Group active leaf IDs by their base ASupport to detect any cross-slice overlaps
+      -- (e.g. cfg[7:0] vs cfg[3:0] or whole cfg vs cfg[7:0]). Disjoint bit-slices
+      -- (e.g. cfg[7:0] vs cfg[15:8]) do NOT overlap and generate zero pairs.
+      leavesByBase :: M.Map ASupport [(Int, ASupport)]
+      leavesByBase =
+          IM.foldlWithKey'
+            (\m lid _ ->
+               let leaf = intToLeaf IM.! lid
+                   base = baseOfSupport leaf
+               in  M.insertWith (++) base [(lid, leaf)] m)
+            M.empty allByLeaf
+
+      -- Map each leafId to other distinct leafIds on the same base that overlap its bits.
+      overlappingLeafIds :: IM.IntMap [Int]
+      overlappingLeafIds =
+          M.foldl'
+            (\acc grp ->
+               case grp of
+                 []  -> acc
+                 [_] -> acc
+                 _   -> foldl' (\acc' (id1, l1) ->
+                                  let ovs = [ id2 | (id2, l2) <- grp, id2 /= id1, supportsOverlap l1 l2 ]
+                                  in  if null ovs then acc' else IM.insert id1 ovs acc')
+                               acc grp)
+            IM.empty leavesByBase
+
+      -- Step 4a: Pairs from definitely UNSAT rules (any rule sharing an overlapping leaf
+      -- with an UNSAT rule is immediately disjoint).
       rset1 = IS.foldl' (\acc i ->
                   let r1 = ruleVec IM.! i
                       rf1 = lookupFact i
-                      peers = S.foldl' (\ps l ->
-                                  foldl' (flip IS.insert) ps (M.findWithDefault [] l allByLeaf))
+                      peers = IS.foldl' (\ps lid ->
+                                  let ovLids = lid : IM.findWithDefault [] lid overlappingLeafIds
+                                  in  foldl' (\ps' l ->
+                                                foldl' (flip IS.insert) ps' (IM.findWithDefault [] l allByLeaf))
+                                             ps ovLids)
                                 IS.empty (rfSupport rf1)
                   in  IS.foldl' (\s j ->
                           if j == i then s
@@ -225,7 +253,7 @@ genDisjointSet dt_state ruleNames pragmas = do
                         acc peers)
                 rset0 unsatRules
 
-      -- Step 4b: Pairs from conflicting pinned leaf values (rfPinned r1 ! l /= rfPinned r2 ! l).
+      -- Step 4b: Pairs from conflicting pinned leaf values on the same leafId.
       -- Guaranteed disjoint without any SAT call!
       addDiffValPairs acc valMap =
           let groups = M.elems valMap
@@ -243,26 +271,23 @@ genDisjointSet dt_state ruleNames pragmas = do
                   in  go s' gs
           in  if M.size valMap <= 1 then acc else go acc groups
 
-      rset2 = M.foldl' addDiffValPairs rset1 pinnedByLeaf
+      rset2 = IM.foldl' addDiffValPairs rset1 pinnedByLeaf
 
       -- Step 5: Collect candidate pairs that require SAT (or syntactic) checking.
-      -- Store as IntMap IntSet (i -> {j | j > i}) to deduplicate in O(1) per pair.
       insertCandPair :: IM.IntMap IS.IntSet -> Int -> Int -> IM.IntMap IS.IntSet
       insertCandPair m a b
         | a == b    = m
         | a < b     = IM.insertWith IS.union a (IS.singleton b) m
         | otherwise = IM.insertWith IS.union b (IS.singleton a) m
 
-      -- 5a: Pairs sharing a leaf in rfFreeSupport (free-free) and (free-pinned)
-      addFreeLeafCands acc leaf freeRs =
-          let -- free-free pairs
-              goFF m [] = m
+      -- 5a: Pairs sharing a leafId in rfFreeSupport (free-free) and (free-pinned)
+      addFreeLeafCands acc lid freeRs =
+          let goFF m [] = m
               goFF m (i:is) =
                   let m' = foldl' (\acc' j -> insertCandPair acc' i j) m is
                   in  goFF m' is
               acc1 = goFF acc freeRs
-              -- free-pinned pairs on the same leaf
-              pinGroups = M.elems (M.findWithDefault M.empty leaf pinnedByLeaf)
+              pinGroups = M.elems (IM.findWithDefault M.empty lid pinnedByLeaf)
               acc2 = foldl' (\m1 i ->
                          foldl' (\m2 grp ->
                              foldl' (\m3 j -> insertCandPair m3 i j) m2 grp)
@@ -270,16 +295,33 @@ genDisjointSet dt_state ruleNames pragmas = do
                        acc1 freeRs
           in  acc2
 
-      candMap0 = M.foldlWithKey' addFreeLeafCands IM.empty freeByLeaf
+      candMap0 = IM.foldlWithKey' addFreeLeafCands IM.empty freeByLeaf
 
-      -- 5b: Pairs involving unknown-satisfiability rules (conservative fallback)
+      -- 5b: Pairs from distinct overlapping bit-slices / whole-vs-slice on the same base
+      candMap1 = IM.foldlWithKey'
+                   (\acc lid1 ovLids ->
+                      let rs1 = IM.findWithDefault [] lid1 allByLeaf
+                      in  foldl' (\acc' lid2 ->
+                                    if lid1 < lid2
+                                    then let rs2 = IM.findWithDefault [] lid2 allByLeaf
+                                         in  foldl' (\m1 i ->
+                                                       foldl' (\m2 j -> insertCandPair m2 i j) m1 rs2)
+                                                    acc' rs1
+                                    else acc')
+                                 acc ovLids)
+                   candMap0 overlappingLeafIds
+
+      -- 5c: Pairs involving unknown-satisfiability rules (conservative fallback)
       candMap = IS.foldl' (\acc i ->
                     let rf1 = lookupFact i
-                        peers = S.foldl' (\ps l ->
-                                    foldl' (flip IS.insert) ps (M.findWithDefault [] l allByLeaf))
+                        peers = IS.foldl' (\ps lid ->
+                                    let ovLids = lid : IM.findWithDefault [] lid overlappingLeafIds
+                                    in  foldl' (\ps' l ->
+                                                  foldl' (flip IS.insert) ps' (IM.findWithDefault [] l allByLeaf))
+                                               ps ovLids)
                                   IS.empty (rfSupport rf1)
                     in  IS.foldl' (\m j -> insertCandPair m i j) acc peers)
-                  candMap0 unknownRules
+                  candMap1 unknownRules
 
       -- Step 6: Check remaining candidate pairs (skipping those already in rset2,
       -- then syntactic pre-filter, then SAT solver).
@@ -336,28 +378,44 @@ extractPragmaMEPairs ruleIdxMap spms = concatMap goPragma spms
 -- -------------------------
 -- Support map and structural fact extraction
 
-type DSupportMap = M.Map AId (S.Set ASupport)
 data ASupport = DMethod AId AId -- state port
                 | DLeaf AId
                 | DDef ADef AId
                 | DClkGate AId AId
                 | DTask AId
+                | DBitSlice ASupport !Integer !Integer -- (baseLeaf, hi, lo) with hi >= lo >= 0
                 deriving (Show, Eq, Ord)
 
 emptyRuleFact :: RuleFact
-emptyRuleFact = RuleFact S.empty M.empty S.empty S.empty S.empty M.empty False True
+emptyRuleFact = RuleFact IS.empty IM.empty IS.empty S.empty S.empty M.empty False True
 
 isLeafDef :: ASupport -> Bool
-isLeafDef (DMethod _ _)  = True
-isLeafDef (DLeaf _)      = True
-isLeafDef (DClkGate _ _) = True
-isLeafDef (DTask _)      = True
-isLeafDef (DDef _ _)     = False
+isLeafDef (DDef _ _) = False
+isLeafDef _          = True
 
-lookupSupport :: DSupportMap -> AId -> (S.Set ASupport)
-lookupSupport m d = M.findWithDefault err d m
-    where err = error $ "DisjointTests findSupport, bad lookup: " ++ show d
-                ++ "\n" ++ show m
+baseOfSupport :: ASupport -> ASupport
+baseOfSupport (DBitSlice b _ _) = b
+baseOfSupport x                 = x
+
+supportsOverlap :: ASupport -> ASupport -> Bool
+supportsOverlap (DBitSlice b1 hi1 lo1) (DBitSlice b2 hi2 lo2) =
+    b1 == b2 && lo1 <= hi2 && lo2 <= hi1
+supportsOverlap (DBitSlice b1 _ _) l2 = b1 == l2
+supportsOverlap l1 (DBitSlice b2 _ _) = l1 == b2
+supportsOverlap l1 l2                 = l1 == l2
+
+-- Returns True iff no two distinct keys in the pinned map overlap on the same base leaf.
+noCrossSliceOverlap :: M.Map ASupport Integer -> Bool
+noCrossSliceOverlap pin
+  | M.size pin <= 1 = True
+  | otherwise =
+      let byBase = M.foldlWithKey'
+                     (\m k _ -> M.insertWith (++) (baseOfSupport k) [k] m)
+                     M.empty pin
+          grpOk []  = True
+          grpOk [_] = True
+          grpOk (x:xs) = all (not . supportsOverlap x) xs && grpOk xs
+      in  all grpOk (M.elems byBase)
 
 hasConflictingMap :: (Ord k, Eq v) => M.Map k v -> M.Map k v -> Bool
 hasConflictingMap m1 m2
@@ -368,36 +426,51 @@ hasConflictingMap m1 m2
                                            Nothing -> False) False m1
   | otherwise = hasConflictingMap m2 m1
 
--- Resolve an expression to a 0-ary ASupport leaf (following ASDef aliases).
+-- Resolve an expression to a whole 0-ary ASupport leaf (following ASDef aliases).
 -- Only 0-ary leaves (no method call arguments) can be safely pinned as constants.
+exprToBaseLeaf :: M.Map AId ADef -> M.Map AId VModInfo -> Int -> AExpr -> Maybe ASupport
+exprToBaseLeaf _ _ 0 _ = Nothing
+exprToBaseLeaf idToDef portMap depth (ASDef _ i) =
+    case M.lookup i idToDef of
+      Just (ADef _ _ rhs _) -> exprToBaseLeaf idToDef portMap (depth - 1) rhs
+      Nothing               -> Nothing
+exprToBaseLeaf _ portMap _ e@(AMethCall { ae_args = [] }) =
+    case getMethodOutputPorts portMap (ae_objid e) (ameth_id e) of
+      [vlogport] -> Just (DMethod (ae_objid e) vlogport)
+      _          -> Nothing
+exprToBaseLeaf _ portMap _ e@(AMethValue {}) =
+    case getMethodOutputPorts portMap (ae_objid e) (ameth_id e) of
+      [vlogport] -> Just (DMethod (ae_objid e) vlogport)
+      _          -> Nothing
+exprToBaseLeaf _ portMap _ (ATupleSel _ e@(AMethCall { ae_args = [] }) idx) =
+    let ports = getMethodOutputPorts portMap (ae_objid e) (ameth_id e)
+    in  Just (DMethod (ae_objid e) (genericIndex ports (idx - 1)))
+exprToBaseLeaf _ portMap _ (ATupleSel _ e@(AMethValue {}) idx) =
+    let ports = getMethodOutputPorts portMap (ae_objid e) (ameth_id e)
+    in  Just (DMethod (ae_objid e) (genericIndex ports (idx - 1)))
+exprToBaseLeaf _ _ _ (ASPort { ae_objid = i })            = Just (DLeaf i)
+exprToBaseLeaf _ _ _ (ASParam { ae_objid = i })           = Just (DLeaf i)
+exprToBaseLeaf _ _ _ (ATaskValue { ae_objid = i })        = Just (DTask i)
+exprToBaseLeaf _ _ _ (AMGate { ae_objid = i, ae_clkid = clk }) = Just (DClkGate i clk)
+exprToBaseLeaf _ _ _ _                                    = Nothing
+
+-- Resolve an expression to either a whole 0-ary leaf or a constant bit-slice of one.
 exprToLeaf :: M.Map AId ADef -> M.Map AId VModInfo -> Int -> AExpr -> Maybe ASupport
 exprToLeaf _ _ 0 _ = Nothing
 exprToLeaf idToDef portMap depth (ASDef _ i) =
     case M.lookup i idToDef of
       Just (ADef _ _ rhs _) -> exprToLeaf idToDef portMap (depth - 1) rhs
       Nothing               -> Nothing
-exprToLeaf _ portMap _ e@(AMethCall { ae_args = [] }) =
-    case getMethodOutputPorts portMap (ae_objid e) (ameth_id e) of
-      [vlogport] -> Just (DMethod (ae_objid e) vlogport)
-      _          -> Nothing
-exprToLeaf _ portMap _ e@(AMethValue {}) =
-    case getMethodOutputPorts portMap (ae_objid e) (ameth_id e) of
-      [vlogport] -> Just (DMethod (ae_objid e) vlogport)
-      _          -> Nothing
-exprToLeaf _ portMap _ (ATupleSel _ e@(AMethCall { ae_args = [] }) idx) =
-    let ports = getMethodOutputPorts portMap (ae_objid e) (ameth_id e)
-    in  Just (DMethod (ae_objid e) (genericIndex ports (idx - 1)))
-exprToLeaf _ portMap _ (ATupleSel _ e@(AMethValue {}) idx) =
-    let ports = getMethodOutputPorts portMap (ae_objid e) (ameth_id e)
-    in  Just (DMethod (ae_objid e) (genericIndex ports (idx - 1)))
-exprToLeaf _ _ _ (ASPort { ae_objid = i })            = Just (DLeaf i)
-exprToLeaf _ _ _ (ASParam { ae_objid = i })           = Just (DLeaf i)
-exprToLeaf _ _ _ (ATaskValue { ae_objid = i })        = Just (DTask i)
-exprToLeaf _ _ _ (AMGate { ae_objid = i, ae_clkid = clk }) = Just (DClkGate i clk)
-exprToLeaf _ _ _ _                                    = Nothing
+exprToLeaf idToDef portMap depth
+    (APrim _ _ PrimExtract [base, ASInt _ _ (IntLit _ _ hi), ASInt _ _ (IntLit _ _ lo)])
+  | hi >= lo && lo >= 0 =
+      case exprToBaseLeaf idToDef portMap (depth - 1) base of
+        Just baseLeaf -> Just (DBitSlice baseLeaf hi lo)
+        Nothing       -> Nothing
+exprToLeaf idToDef portMap depth e = exprToBaseLeaf idToDef portMap depth e
 
--- Collect pinned 0-ary leaf assignments, positive/negative def IDs, expression
--- equalities, syntactic UNSAT flag, and whether all conjuncts were pure 0-ary leaf pins.
+-- Collect pinned 0-ary leaf/slice assignments, positive/negative def IDs, expression
+-- equalities, syntactic UNSAT flag, and whether all conjuncts were pure 0-ary leaf/slice pins.
 collectLeafFacts :: M.Map AId ADef -> M.Map AId VModInfo -> [AExpr] ->
                     (M.Map ASupport Integer, S.Set AId, S.Set AId, M.Map AExpr Integer, Bool, Bool, S.Set AId)
 collectLeafFacts idToDef portMap es0 =
@@ -464,10 +537,11 @@ collectLeafFacts idToDef portMap es0 =
 
 buildDisjointMeta :: [ADef] -> [AVInst] -> [(ARuleId, [AExpr], Maybe ARuleId)] -> DisjointMeta
 buildDisjointMeta adefs avis rs =
-    DisjointMeta { dmSupportMap = supportMap
-                 , dmRuleFacts  = ruleFacts
+    DisjointMeta { dmRuleFacts  = ruleFacts
                  , dmIdToDef    = idToDef
                  , dmPortMap    = portMap
+                 , dmLeafToInt  = leafToIntFinal
+                 , dmIntToLeaf  = intToLeafFinal
                  }
   where
     idToDef :: M.Map AId ADef
@@ -478,24 +552,46 @@ buildDisjointMeta adefs avis rs =
     portMap :: M.Map AId VModInfo
     portMap = M.fromList [ (avi_vname avi, avi_vmi avi) | avi <- avis ]
 
-    supportMap :: DSupportMap
-    supportMap = foldl' generator M.empty [ (i, es) | (i, es, _) <- rs ]
+    -- Intern ASupport leaves to dense Int IDs while building support sets as IntSet
+    internLeaf :: (M.Map ASupport Int, IM.IntMap ASupport, Int) -> ASupport ->
+                  (Int, (M.Map ASupport Int, IM.IntMap ASupport, Int))
+    internLeaf st@(l2i, i2l, nxt) l =
+        case M.lookup l l2i of
+          Just lid -> (lid, st)
+          Nothing  -> (nxt, (M.insert l nxt l2i, IM.insert nxt l i2l, nxt + 1))
 
-    generator :: (AExprs a) => DSupportMap -> (AId, a) -> DSupportMap
-    generator m (i, es)
-      | M.member i m = m
-      | otherwise    = m''
+    internLeaves :: (M.Map ASupport Int, IM.IntMap ASupport, Int) -> [ASupport] ->
+                    (IS.IntSet, (M.Map ASupport Int, IM.IntMap ASupport, Int))
+    internLeaves st0 ls =
+        foldl' (\(s, st) l -> let (lid, st') = internLeaf st l in (IS.insert lid s, st'))
+               (IS.empty, st0) ls
+
+    (supportMap, (leafToInt0, intToLeaf0, nextLeafId0)) =
+        foldl' generator (M.empty, (M.empty, IM.empty, 0)) [ (i, es) | (i, es, _) <- rs ]
+
+    generator :: (AExprs a) =>
+                 (M.Map AId IS.IntSet, (M.Map ASupport Int, IM.IntMap ASupport, Int)) ->
+                 (AId, a) ->
+                 (M.Map AId IS.IntSet, (M.Map ASupport Int, IM.IntMap ASupport, Int))
+    generator acc@(m, _) (i, es)
+      | M.member i m = acc
+      | otherwise    = (m'', internSt2)
       where
         fanins = findAExprs findSupport es
         faninIds = [ di | (DDef _ di) <- fanins ]
-        m' = foldl' generator m [ (di, def) | (DDef def di) <- fanins ]
-        localSupports = S.fromList $ filter isLeafDef fanins
-        childSupports = S.unions $ map (lookupSupport m') faninIds
-        m'' = M.insert i (localSupports `S.union` childSupports) m'
+        (m', internSt1) = foldl' generator acc [ (di, def) | (DDef def di) <- fanins ]
+        (localSupports, internSt2) = internLeaves internSt1 (filter isLeafDef fanins)
+        childSupports = IS.unions $ map (\di -> M.findWithDefault IS.empty di m') faninIds
+        m'' = M.insert i (IS.union localSupports childSupports) m'
 
     findSupport :: AExpr -> [ASupport]
     findSupport (ASDef _ i) = [DDef def i]
         where def = M.findWithDefault (err i) i idToDef
+    findSupport (APrim _ _ PrimExtract [base, ASInt _ _ (IntLit _ _ hi), ASInt _ _ (IntLit _ _ lo)])
+      | hi >= lo && lo >= 0 =
+          case exprToBaseLeaf idToDef portMap 8 base of
+            Just baseLeaf -> [DBitSlice baseLeaf hi lo]
+            Nothing       -> findAExprs findSupport [base]
     findSupport (APrim { ae_args = es }) = findAExprs findSupport es
     findSupport e@(AMethCall { ae_args = es }) =
       case getMethodOutputPorts portMap (ae_objid e) (ameth_id e) of
@@ -525,25 +621,33 @@ buildDisjointMeta adefs avis rs =
     findSupport (AMGate { ae_objid = i, ae_clkid = clk }) = [DClkGate i clk]
     findSupport _                                   = []
 
-    ruleFacts :: M.Map ARuleId RuleFact
-    ruleFacts = M.fromList [ (rid, buildRuleFact rid es) | (rid, es, _) <- rs ]
+    (ruleFacts, (leafToIntFinal, intToLeafFinal, _)) =
+        foldl' buildRuleFact (M.empty, (leafToInt0, intToLeaf0, nextLeafId0)) rs
 
-    buildRuleFact :: ARuleId -> [AExpr] -> RuleFact
-    buildRuleFact rid es0 =
-        let sup = M.findWithDefault S.empty rid supportMap
-            (pin, posD, negD, eqs, unsat, allPin, _) =
+    buildRuleFact (rfAcc, internSt) (rid, es0, _) =
+        let sup = M.findWithDefault IS.empty rid supportMap
+            (pinRaw, posD, negD, eqs, unsat, allPinRaw, _) =
                 collectLeafFacts idToDef portMap es0
-            freeSup = S.difference sup (M.keysSet pin)
-        in  RuleFact
-              { rfSupport     = sup
-              , rfPinned      = pin
-              , rfFreeSupport = freeSup
-              , rfPosDefs     = posD
-              , rfNegDefs     = negD
-              , rfExprEqs     = eqs
-              , rfTrivUnsat   = unsat
-              , rfAllPinned   = allPin
-              }
+            allPin = allPinRaw && noCrossSliceOverlap pinRaw
+            (pinInt, internSt') =
+                M.foldlWithKey'
+                  (\(im, st) k v ->
+                     let (lid, st') = internLeaf st k
+                     in  (IM.insert lid v im, st'))
+                  (IM.empty, internSt) pinRaw
+            pinnedKeySet = IM.keysSet pinInt
+            freeSup = IS.difference sup pinnedKeySet
+            rf = RuleFact
+                   { rfSupport     = sup
+                   , rfPinned      = pinInt
+                   , rfFreeSupport = freeSup
+                   , rfPosDefs     = posD
+                   , rfNegDefs     = negD
+                   , rfExprEqs     = eqs
+                   , rfTrivUnsat   = unsat
+                   , rfAllPinned   = allPin
+                   }
+        in  (M.insert rid rf rfAcc, internSt')
 
 -- -------------------------
 getMeta :: DisjointTestState -> DisjointMeta
@@ -557,3 +661,5 @@ instance PPrint ASupport where
     pPrint d _ (DDef _ i)    = parens $ text "DDef" <+> pPrint d 0 i
     pPrint d _ (DClkGate m c) = parens $ text "DClkGate" <+> pPrint d 0 (m,c)
     pPrint d _ (DTask i)    = parens $ text "DTask" <+> pPrint d 0 i
+    pPrint d _ (DBitSlice b hi lo) =
+        parens $ text "DBitSlice" <+> pPrint d 0 b <+> pPrint d 0 (hi, lo)

@@ -19,6 +19,8 @@ import Prelude hiding ((<>))
 
 import Data.List
 import Data.Maybe
+import Control.Concurrent(getNumCapabilities, setNumCapabilities)
+import Control.Exception(finally)
 import Control.Monad(when, foldM)
 import Control.Monad.Except(ExceptT, runExceptT, throwError)
 import Control.Monad.State(StateT, runStateT, lift, get, put)
@@ -26,6 +28,7 @@ import System.IO.Unsafe
 import Debug.Trace(traceM)
 import qualified Data.Map as M
 import qualified Data.Set as S
+import qualified ParUtil
 
 import qualified GraphMap as G
 import qualified GraphWrapper as GW
@@ -424,8 +427,12 @@ aSchedule :: ErrorHandle -> Flags ->
              String -> PathUrgencyPairs -> [PProp] -> APackage ->
              IO (Either AScheduleErrInfo (AScheduleInfo, APackage))
 aSchedule errh flags prefix urgency_pairs pps amod = do
+    oldCaps <- getNumCapabilities
+    let usePar = length (apkg_rules amod) >= 256
+    when usePar ParUtil.enableParCapabilities
     let f = aSchedule' errh flags prefix urgency_pairs pps amod
-    (result, s) <- runStateT (runExceptT f) initSState
+    (result, s) <- finally (runStateT (runExceptT f) initSState)
+                           (when usePar $ setNumCapabilities oldCaps)
     let
         processWarning e@(pos,msg) =
             (pos, getErrMsgTag msg, showWarningList [e])
@@ -1357,11 +1364,6 @@ aSchedule_step2 errh flags prefix pps urgency_pairs amod ( scConflictMap0
                             nest 2 $ pPrint PDReadable 0 seq_graph])
 
 
-  -- make a reachables map, which includes all edges (even through methods)
-  seq_reachmap <-
-      convIO $ mkReachableMap ifcRuleNames userRuleNames
-                              seq_graph sched_id_order
-
   -- before adding biasing edges, first check whether the combined graph
   -- has any cycles, and report them as errors
   tr "checkCombinedGraphForCycles" $
@@ -1385,9 +1387,9 @@ aSchedule_step2 errh flags prefix pps urgency_pairs amod ( scConflictMap0
   (gen_backend2, implied_edges) <-
       tr "verifyStaticScheduleTwoRules" $
       verifyStaticScheduleTwoRules errh flags gen_backend1 nm
-          ruleBetweenMap ruleMethodUseMap ruleNames
+          ruleBetweenMap ruleMethodUseMap ifcRuleNames userRuleNames
           exclusive_rules_db cf_rules_test setToTestForStaticSchedule
-          seq_reachmap seq_map seq_graph sched_id_order
+          seq_map seq_graph sched_id_order
 
   -- the implied edges are only between CF/ME rules so it is OK to add them all
   let seq_graph_implied = addEdgesToCSGraph implied_edges seq_graph
@@ -1743,17 +1745,12 @@ aSchedule_step3 errh flags prefix pps amod ( scConflictMap0
 
   -- ====================
 
-  -- make a reachables map, which includes all edges (even through methods)
-  seq_reachmap_no_ffunc <-
-      convIO $ mkReachableMap ifcRuleNames userRuleNames
-                              seq_graph_final_no_ffunc sched_id_order
-
   -- check for Bug 1363: that there is no path from a method's Sched node
   -- to its Exec node, except via the direct edge (otherwise, when merging
   -- schedules, the two nodes collapse and a cycle is created)
-  when (strictMethodSched flags) $
-      checkMethodCycles nm ifcRuleNames
-                        seq_reachmap_no_ffunc
+  when (strictMethodSched flags && not (null ifcRuleNames)) $
+      checkMethodCycles nm ifcRuleNames userRuleNames
+                        seq_graph_final_no_ffunc
                         seq_map_final_no_ffunc
                         sched_id_order
 
@@ -3744,7 +3741,14 @@ mkExclusiveRulesDB rule_names rule_uses_map disjoint_set are_cf cf_map sc_map
               then []
               else [(r1, (ds, es))]
 
-      rs = concatMap mkOneRule rule_names
+      chunksOfList _ [] = []
+      chunksOfList k xs = let (h, t) = splitAt k xs in h : chunksOfList k t
+
+      numRules = length rule_names
+      rs = if numRules >= 256
+           then concat $ ParUtil.parMapNF (concatMap mkOneRule)
+                                          (chunksOfList (max 32 (numRules `div` 32)) rule_names)
+           else concatMap mkOneRule rule_names
   in
       ExclusiveRulesDB (M.fromList rs)
 
@@ -3968,33 +3972,6 @@ mkConflictMap flags dtstate rule_meth_map ncset@(NoConflictSet ncSet) ignore_con
                 _ -> let cs' = ((m1,m2):cs)
                      in  return (cs', b, dts')
 
-        checkUses ::
-          (ARuleId, (AExpr, MethodIdMap)) ->
-          ([(ARuleId, [Conflicts])], S.Set (ARuleId, ARuleId), DisjointTestState) ->
-          (ARuleId, (AExpr, MethodIdMap)) ->
-          SM ([(ARuleId, [Conflicts])], S.Set (ARuleId, ARuleId), DisjointTestState)
-        checkUses (rule1, (p1, usemap1)) (es, igns, dts) (rule2, (p2, usemap2)) =
-          -- assume that checking disjointness is cheaper than computing
-          -- the set of conflicts
-          if (ignore_conflicts rule1 rule2)
-          then return (es, igns, dts)
-          else let cs = conflicts ncset usemap1 usemap2
-               in if (null cs)
-                  then return (es, igns, dts)
-                  else if (not (schedConds flags))
-                  then let cs' = map (\ ((m1,c1),(m2,c2)) -> (m1,m2)) cs
-                           es' = ((rule2, [CUse cs']):es)
-                       in  return (es', igns, dts)
-                  else do (cs', ignored, dts')
-                              <- foldM (checkOneUse rule1 rule2 p1 p2) ([], False, dts) cs
-                          let igns' = if ignored
-                                      then S.insert (rule1, rule2) igns
-                                      else igns
-                          if (null cs')
-                            then return (es, igns', dts')
-                            else let es' = ((rule2, [CUse (reverse cs')]):es)
-                                 in  return (es', igns', dts')
-
         candRule2s :: ARuleId -> MethodIdMap -> [(ARuleId, (AExpr, MethodIdMap))]
         candRule2s rule1 usemap1 =
             let r2Ids = case mPrevMap of
@@ -4009,17 +3986,63 @@ mkConflictMap flags dtstate rule_meth_map ncset@(NoConflictSet ncSet) ignore_con
                               ]
             in  [ (r2, v2) | r2 <- r2Ids, Just v2 <- [M.lookup r2 rule_meth_map] ]
 
+        -- Pure per-rule conflict candidate extraction (safe to run in parallel).
+        -- All SMT/Yices/STP checks remain strictly sequential below.
+        computeRuleConflicts ::
+            (ARuleId, (AExpr, MethodIdMap)) ->
+            (ARuleId, AExpr, [(ARuleId, AExpr, [((MethodId, AExpr), (MethodId, AExpr))])])
+        computeRuleConflicts (rule1, (p1, usemap1)) =
+            let hits = [ (rule2, p2, cs)
+                       | (rule2, (p2, usemap2)) <- candRule2s rule1 usemap1
+                       , not (ignore_conflicts rule1 rule2)
+                       , let cs = conflicts ncset usemap1 usemap2
+                       , not (null cs)
+                       ]
+            in  (rule1, p1, hits)
+
+        chunksOfList _ [] = []
+        chunksOfList k xs = let (h, t) = splitAt k xs in h : chunksOfList k t
+
+        ruleEntries = M.toList rule_meth_map
+        numRules = length ruleEntries
+
+        pureConflicts =
+            if numRules >= 256
+            then concat $ ParUtil.parMapNF (map computeRuleConflicts)
+                                           (chunksOfList (max 32 (numRules `div` 32)) ruleEntries)
+            else map computeRuleConflicts ruleEntries
+
+        checkHits ::
+          ARuleId -> AExpr ->
+          ([(ARuleId, [Conflicts])], S.Set (ARuleId, ARuleId), DisjointTestState) ->
+          (ARuleId, AExpr, [((MethodId, AExpr), (MethodId, AExpr))]) ->
+          SM ([(ARuleId, [Conflicts])], S.Set (ARuleId, ARuleId), DisjointTestState)
+        checkHits rule1 p1 (es, igns, dts) (rule2, p2, cs) =
+          if not (schedConds flags)
+          then let cs' = map (\ ((m1,_),(m2,_)) -> (m1,m2)) cs
+                   es' = ((rule2, [CUse cs']):es)
+               in  return (es', igns, dts)
+          else do (cs', ignored, dts')
+                      <- foldM (checkOneUse rule1 rule2 p1 p2) ([], False, dts) cs
+                  let igns' = if ignored
+                              then S.insert (rule1, rule2) igns
+                              else igns
+                  if null cs'
+                    then return (es, igns', dts')
+                    else let es' = ((rule2, [CUse (reverse cs')]):es)
+                         in  return (es', igns', dts')
+
         checkRule ::
           ([(ARuleId, [(ARuleId, [Conflicts])])], S.Set (ARuleId, ARuleId), DisjointTestState) ->
-          (ARuleId, (AExpr, MethodIdMap)) ->
+          (ARuleId, AExpr, [(ARuleId, AExpr, [((MethodId, AExpr), (MethodId, AExpr))])]) ->
           SM ([(ARuleId, [(ARuleId, [Conflicts])])], S.Set (ARuleId, ARuleId), DisjointTestState)
-        checkRule (ps, igns, dts) ru@(rule1, (p1, usemap1)) = do
-          (es, igns', dts') <- foldM (checkUses ru) ([], igns, dts) (candRule2s rule1 usemap1)
+        checkRule (ps, igns, dts) (rule1, p1, hits) = do
+          (es, igns', dts') <- foldM (checkHits rule1 p1) ([], igns, dts) hits
           let ps' = ((rule1, es):ps)
           return (ps', igns', dts')
     in
         do (res, igns, dtstate') <-
-               foldM checkRule ([], S.empty, dtstate) (M.toList rule_meth_map)
+               foldM checkRule ([], S.empty, dtstate) pureConflicts
            return (G.fromList res, igns, dtstate')
 
 -- ----------
@@ -4579,16 +4602,16 @@ verifyStaticScheduleOneRule errh flags gen_backend
 verifyStaticScheduleTwoRules ::
     ErrorHandle -> Flags -> Maybe Backend -> AId ->
     RuleBetweenMap -> RuleMethodUseMap ->
-    [ARuleId] -> ExclusiveRulesDB -> RuleDisjointTest ->
+    [ARuleId] -> [ARuleId] -> ExclusiveRulesDB -> RuleDisjointTest ->
     S.Set (ARuleId, ARuleId) ->
-    ReachableMap -> CSMap -> [(CSNode,[CSNode])] -> SchedOrdMap ->
+    CSMap -> [(CSNode,[CSNode])] -> SchedOrdMap ->
     SM (Maybe Backend, [(CSNode, CSNode, CSEdge)])
 verifyStaticScheduleTwoRules errh flags gen_backend moduleId
                              ruleBetweenMap ruleMethodUseMap
-                             ruleNames erdb cf_rules_test setToTest
-                             reachmap seq_map seq_graph sched_id_order
+                             ifcRuleNames userRuleNames erdb cf_rules_test setToTest
+                             seq_map seq_graph sched_id_order
   | M.null ruleBetweenMap = return (gen_backend, [])
-  | otherwise =
+  | otherwise = do
     let
         rbInsts = S.fromList [ inst | (MethodId inst _, _) <- M.keys ruleBetweenMap ]
 
@@ -4611,24 +4634,16 @@ verifyStaticScheduleTwoRules errh flags gen_backend moduleId
         excl_or_cf r1 r2 = areRulesExclusive erdb r1 r2 ||
                            cf_rules_test r1 r2
 
-        checkPair ::
+        findBadPairs ::
             ARuleId -> M.Map AId [(AId, AExpr)] -> ARuleId ->
-            [Either EMsg (ARuleId, ARuleId, [(MethodId, MethodId)])]
-        checkPair r1 r1_usemap r2
+            Maybe (ARuleId, ARuleId, [((MethodId, MethodId), [ARuleId])], [((MethodId, MethodId), [ARuleId])])
+        findBadPairs r1 r1_usemap r2
           | (r1 == r2) ||
-            not ((excl_or_cf r1 r2) || (S.member (r1, r2) setToTest)) = []
+            not ((excl_or_cf r1 r2) || (S.member (r1, r2) setToTest)) = Nothing
           | otherwise =
-            let
-                r2_usemap = M.findWithDefault M.empty r2 rbRuleUses
-
-                checkOneInstance ::
-                    (AId, [(AId, AExpr)]) ->
-                    -- Left indicates (r1,r2), Right indicates (r2,r1)
-                    [Either ((MethodId, MethodId), [ARuleId])
-                            ((MethodId, MethodId), [ARuleId])]
+            let r2_usemap = M.findWithDefault M.empty r2 rbRuleUses
                 checkOneInstance (inst, methods1) =
-                    let
-                        lookupRule m1 m2 =
+                    let lookupRule m1 m2 =
                           case (M.lookup (m1,m2) ruleBetweenMap) of
                             Just rs -> [Left ((m1,m2),rs)]
                             Nothing ->
@@ -4645,48 +4660,15 @@ verifyStaticScheduleTwoRules errh flags gen_backend moduleId
                                 let m2 = MethodId inst methId2
                           ]
                     in  [ p | (m1,m2) <- pairs, p <- lookupRule m1 m2 ]
-
                 bad_pairs_one_rule =
                     concatMap checkOneInstance (M.toList r1_usemap)
                 (left_pairs, right_pairs) = separate bad_pairs_one_rule
+            in  if null left_pairs && null right_pairs
+                then Nothing
+                else Just (r1, r2, left_pairs, right_pairs)
 
-                pfpMethUse ((m1,m2),rs) = (pfpString m1, pfpString m2,
-                                           map pfpString rs)
-
-                -- check for an error in the given direction
-                check_err ra rb uses =
-                  case (M.lookup (mkCSNExec sched_id_order ra) reachmap) of
-                    Nothing -> [Right (rb, ra, map fst uses)]
-                    Just reachables ->
-                      case (lookup (mkCSNExec sched_id_order rb) reachables) of
-                        Nothing -> [Right (rb, ra, map fst uses)]
-                        Just raw_path ->
-                          let path = reverse raw_path
-                              (expl_doc, path_strs) =
-                                  mkPathExplanation seq_map path
-                          in  [Left (getPosition ra,
-                                     EDynamicExecOrderTwoRules
-                                      (pfpString ra) (pfpString rb)
-                                      (map pfpMethUse uses)
-                                      path_strs expl_doc)]
-
-                check_left_err  = check_err r2 r1 left_pairs
-                check_right_err = check_err r1 r2 right_pairs
-            in
-                if (not (null left_pairs))
-                then if (not (null right_pairs))
-                     then [Left (getPosition r1,
-                                 EDynamicExecOrderTwoRulesBothDir
-                                  (pfpString r1) (pfpString r2)
-                                  (map pfpMethUse left_pairs)
-                                  (map pfpMethUse right_pairs))]
-                     else check_left_err
-                else if (not (null right_pairs))
-                     then check_right_err
-                     else []
-
-        allChecked =
-            [ res
+        badPairCands =
+            [ cand
             | (r1, r1_usemap) <- M.toList rbRuleUses
             , let idx1 = ruleToIdx M.! r1
             , let candR2s = S.toList $ S.fromList
@@ -4696,36 +4678,61 @@ verifyStaticScheduleTwoRules errh flags gen_backend moduleId
                     , (ruleToIdx M.! r2) > idx1
                     ]
             , r2 <- candR2s
-            , res <- checkPair r1 r1_usemap r2
+            , Just cand <- [findBadPairs r1 r1_usemap r2]
             ]
 
-        (pair_errs, raw_edges) = separate allChecked
+    if null badPairCands
+      then return (gen_backend, [])
+      else do
+        -- Only compute reachability for the exact Exec nodes needed by badPairCands
+        let neededSrcs = S.toList $ S.fromList
+                [ mkCSNExec sched_id_order ra
+                | (r1, r2, lp, rp) <- badPairCands
+                , ra <- if not (null lp) && null rp then [r2]
+                        else if null lp && not (null rp) then [r1]
+                        else []
+                ]
+        reachmap <- convIO $ mkReachableMapForSources ifcRuleNames userRuleNames
+                                                      seq_graph sched_id_order neededSrcs
+        let pfpMethUse ((m1,m2),rs) = (pfpString m1, pfpString m2,
+                                       map pfpString rs)
+            check_err ra rb uses =
+              case (M.lookup (mkCSNExec sched_id_order ra) reachmap) of
+                Nothing -> [Right (rb, ra, map fst uses)]
+                Just reachables ->
+                  case (lookup (mkCSNExec sched_id_order rb) reachables) of
+                    Nothing -> [Right (rb, ra, map fst uses)]
+                    Just raw_path ->
+                      let path = reverse raw_path
+                          (expl_doc, path_strs) =
+                              mkPathExplanation seq_map path
+                      in  [Left (getPosition ra,
+                                 EDynamicExecOrderTwoRules
+                                  (pfpString ra) (pfpString rb)
+                                  (map pfpMethUse uses)
+                                  path_strs expl_doc)]
+            evalCand (r1, r2, left_pairs, right_pairs)
+              | not (null left_pairs) && not (null right_pairs) =
+                  [Left (getPosition r1,
+                         EDynamicExecOrderTwoRulesBothDir
+                          (pfpString r1) (pfpString r2)
+                          (map pfpMethUse left_pairs)
+                          (map pfpMethUse right_pairs))]
+              | not (null left_pairs)  = check_err r2 r1 left_pairs
+              | otherwise              = check_err r1 r2 right_pairs
 
-        edges = [ (mkCSNExec sched_id_order r1, mkCSNExec sched_id_order r2, CSE_Conflict [CArbitraryChoice])
-                      | (r1, r2, _) <- raw_edges ]
+            (pair_errs, raw_edges) = separate (concatMap evalCand badPairCands)
 
-        -- Because the reachmap was not updated incrementally as new edges
-        -- were added, a loop could have been created with two or more new
-        -- edges.  Rather than update the reachmap incrementally, we can
-        -- just look for a cycle in the graph plus the new edges -- relying
-        -- on the graph being cycle-free (if there was a cycle, it was
-        -- already reported as an error to the user)
-        --
-        -- Note: We could avoid using the reachmap entirely by not
-        -- erroring in "checkSecondRule" above, but always creating an
-        -- edge and then looking for a cycle at the end (as we do here).
-        -- This simplifies everything into one process, but it may be nice
-        -- to report the errors the different types of errors this way.
-        -- XXX How hard would it be to detect the different cases?
-        cycle_errs = checkCSGraphWithDynamicSchedEdges moduleId
-                         raw_edges edges seq_map seq_graph sched_id_order
+            edges = [ (mkCSNExec sched_id_order r1, mkCSNExec sched_id_order r2, CSE_Conflict [CArbitraryChoice])
+                          | (r1, r2, _) <- raw_edges ]
 
+            cycle_errs = checkCSGraphWithDynamicSchedEdges moduleId
+                             raw_edges edges seq_map seq_graph sched_id_order
 
-        errs = pair_errs ++ cycle_errs
-    in
+            errs = pair_errs ++ cycle_errs
         if (null errs)
-        then return (gen_backend, edges)
-        else
+          then return (gen_backend, edges)
+          else
             if (backend flags == Just Bluesim)
             then throwError (EMsgs errs)
             else convEM errh $
@@ -4840,8 +4847,8 @@ makeUnsyncSet avis =
 -- (not of a different method).  (Technically, we can't arrive back at
 -- the Sched node anyway, because cycles have been removed.)
 
-checkMethodCycles :: AId -> [AId] -> ReachableMap -> CSMap -> SchedOrdMap -> SM ()
-checkMethodCycles moduleId ifcRuleNames reachmap seq_map sched_id_order = do
+checkMethodCycles :: AId -> [AId] -> [AId] -> [(CSNode,[CSNode])] -> CSMap -> SchedOrdMap -> SM ()
+checkMethodCycles moduleId ifcRuleNames userRuleNames seq_graph seq_map sched_id_order = do
   let
       -- for efficiency of lookup, make the ifc names a set
       ifc_id_set = S.fromList ifcRuleNames
@@ -4853,75 +4860,64 @@ checkMethodCycles moduleId ifcRuleNames reachmap seq_map sched_id_order = do
                      -- don't include the path to the exec
                      n /= (mkCSNExec sched_id_order i) ]
 
-      -- XXX this could be constructed by mapping a function onto the
-      -- XXX existing "seq_map"; would that be more efficient?
-      -- make the outgoing edges easily searchable
-      meth_outgoing_edges_map :: M.Map AId [CSNode]
-      meth_outgoing_edges_map =
-          M.fromList $ joinByFst $ meth_sched_outgoing_edges
+  if null meth_sched_outgoing_edges
+    then return ()
+    else do
+      let srcNodes = S.toList $ S.fromList (map snd meth_sched_outgoing_edges)
+      reachmap <- convIO $ mkReachableMapForSources ifcRuleNames userRuleNames
+                                                    seq_graph sched_id_order srcNodes
+      let
+          -- make the outgoing edges easily searchable
+          meth_outgoing_edges_map :: M.Map AId [CSNode]
+          meth_outgoing_edges_map =
+              M.fromList $ joinByFst $ meth_sched_outgoing_edges
 
-      findOutgoingSchedEdges m =
-          -- if it's not in the map, there are no outgoing edges
-          fromMaybe [] (M.lookup m meth_outgoing_edges_map)
+          findOutgoingSchedEdges m =
+              -- if it's not in the map, there are no outgoing edges
+              fromMaybe [] (M.lookup m meth_outgoing_edges_map)
 
-      -- like the reachmap, but only keep the reachable method Exec nodes
-      -- (and filter out empty reachables?)
-      reachable_meth_exec_map :: M.Map CSNode [(AId, [CSNode])]
-      reachable_meth_exec_map =
-          let -- only keep the reachable method Exec nodes
-              -- (and remove keys which are left with an empty reachables list)
-              prune_reachables rs =
-                  let rs' = [ (i,ps) | r@(CSN_Exec i _, ps) <- rs, isMethodId i ]
-                  in  if (null rs')
-                      then Nothing
-                      else Just rs'
-          in  M.mapMaybe prune_reachables reachmap
+          -- like the reachmap, but only keep the reachable method Exec nodes
+          reachable_meth_exec_map :: M.Map CSNode [(AId, [CSNode])]
+          reachable_meth_exec_map =
+              let prune_reachables rs =
+                      let rs' = [ (i,ps) | (CSN_Exec i _, ps) <- rs, isMethodId i ]
+                      in  if (null rs')
+                          then Nothing
+                          else Just rs'
+              in  M.mapMaybe prune_reachables reachmap
 
-      findReachableMethExecs n =
-          fromMaybe [] (M.lookup n reachable_meth_exec_map)
+          findReachableMethExecs n =
+              fromMaybe [] (M.lookup n reachable_meth_exec_map)
 
-      hasSchedToExecPath m =
-        let
-            out_rs = findOutgoingSchedEdges m
-            reachable_methods = concatMap findReachableMethExecs out_rs
-        in
-            case (lookup m reachable_methods) of
-               Nothing -> Nothing
-               Just raw_path -> -- the path is in reverse
-                                -- and add the final node to the front,
-                                -- to make it a cycle
-                                Just (m, mkCSNSched sched_id_order m : reverse raw_path)
+          hasSchedToExecPath m =
+            let out_rs = findOutgoingSchedEdges m
+                reachable_methods = concatMap findReachableMethExecs out_rs
+            in  case (lookup m reachable_methods) of
+                   Nothing -> Nothing
+                   Just raw_path ->
+                       Just (m, mkCSNSched sched_id_order m : reverse raw_path)
 
-      -- bad methods
-      bad_meths :: [(AId,[CSNode])]
-      bad_meths = mapMaybe hasSchedToExecPath ifcRuleNames
+          bad_meths :: [(AId,[CSNode])]
+          bad_meths = mapMaybe hasSchedToExecPath ifcRuleNames
 
-      mkMethSchedErr :: (AId,[CSNode]) -> EMsg
-      mkMethSchedErr (meth, path_nodes) =
-          let
-              -- make the explanation doc
-              (expl_doc, path_strs) = mkPathExplanation seq_map path_nodes
-          in
-              (getPosition meth, -- getPosition moduleId ?
-               EMethodSchedToExec (pfpString meth) path_strs expl_doc)
+          mkMethSchedErr :: (AId,[CSNode]) -> EMsg
+          mkMethSchedErr (meth, path_nodes) =
+              let (expl_doc, path_strs) = mkPathExplanation seq_map path_nodes
+              in  (getPosition meth,
+                   EMethodSchedToExec (pfpString meth) path_strs expl_doc)
 
-  when (not (null bad_meths)) $
-      throwError (EMsgs (map mkMethSchedErr bad_meths))
+      when (not (null bad_meths)) $
+          throwError (EMsgs (map mkMethSchedErr bad_meths))
 
 
 -- ========================================================================
--- generate the reachability graph for the final combined graph (no ffunc)
--- including edges through methods
-
--- Unlike computing SchedInfo where we don't want to find reachable nodes
--- through methods, this computes reachabilities based on ALL edges.
--- It is used by "checkMethodCycles" to check for Bug 1363 and by
--- "verifyStaticScheduleTwoRules" to check for Bug 1401.
+-- generate the reachability graph for a specific set of source nodes
 
 type ReachableMap = M.Map CSNode [(CSNode, [CSNode])]
 
-mkReachableMap :: [AId] -> [AId] -> [(CSNode,[CSNode])] -> SchedOrdMap -> IO ReachableMap
-mkReachableMap ifcRuleNames userRuleNames seq_graph sched_id_order = do
+mkReachableMapForSources :: [AId] -> [AId] -> [(CSNode,[CSNode])] -> SchedOrdMap -> [CSNode] -> IO ReachableMap
+mkReachableMapForSources _ _ _ _ [] = return M.empty
+mkReachableMapForSources ifcRuleNames userRuleNames seq_graph sched_id_order srcNodes = do
   let
       all_ids = ifcRuleNames ++ userRuleNames
 
@@ -4935,11 +4931,10 @@ mkReachableMap ifcRuleNames userRuleNames seq_graph sched_id_order = do
       seq_edges :: [(CSNode, CSNode)]
       seq_edges = [ (r2, r1) | (r1, r2s) <- seq_graph, r2 <- r2s ]
 
-  --seq_reachables :: [(CSNode, [(CSNode, [CSNode])])]
   seq_reachables <- do
       seq_path_graph <- GW.makeGraph seq_nodes seq_edges
-      reachables <- GW.findReachablesIO seq_path_graph seq_nodes
-      return (zip seq_nodes reachables)
+      reachables <- GW.findReachablesIO seq_path_graph srcNodes
+      return (zip srcNodes reachables)
 
   -- filter out the empty reachables
   let seq_reachables_filtered = filter (not . null . snd) seq_reachables
