@@ -4,12 +4,14 @@ module SimBlocksToC ( simBlocksToC
                     ) where
 
 import Data.Bits(shiftR, (.&.))
-import Data.List(find, genericLength, sortBy, groupBy)
+import Data.List(find, genericLength, sortBy, groupBy, foldl')
 import Data.List.Split(wordsBy)
 import Data.Maybe(catMaybes, isJust, fromJust)
 import Data.Function(on)
 import Control.Monad.State.Strict(runState)
+import System.Environment(lookupEnv)
 import System.Time -- XXX: in old-time package
+import Text.Read(readMaybe)
 import qualified Data.ByteString.Builder as BB
 import qualified Data.Map as M
 import qualified Data.Set as S
@@ -109,10 +111,12 @@ simBlocksToC flags time top_block def_clk def_rst
                   (inst, mod) <- mkInstanceMap sb_map top_block,
                   let wide_defs = M.findWithDefault S.empty mod wdef_mod_map,
                   not (S.null wide_defs) ]
+        (clk_prop_map, covered_clk_insts) =
+            computeHierarchicalSetClk sb_map top_block clk_groups
 
-    let cvtModBlock = convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused_set top_block writeFileC
+    let cvtModBlock = convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map clk_prop_map reused_set top_block writeFileC
         cvtSched = convertSchedules flags time top_block def_clk def_rst sb_map ff_map
-                                    wdef_inst_map scheds clk_groups gate_info writeFileC
+                                    wdef_inst_map covered_clk_insts scheds clk_groups gate_info writeFileC
         sbWeight sb = length (get_rule_fns sb) + length (get_method_fns sb) +
                       length (sb_publicDefs sb) + length (sb_privateDefs sb) +
                       length (sb_state sb)
@@ -160,6 +164,96 @@ mkInstanceMap sb_map i =
                   in  [("",i)] ++ concatMap mkSubs (sb_state sb)
   in  mapFst (addInstQual "top") (mkMap i)
 
+-- Compute sound hierarchical set_clk_<dom> propagation across the module tree.
+-- For each non-primitive module M and clock domain d in sb_domains M, if EVERY
+-- instance p of M has (p, d) in clk_groups and has the exact same direct child
+-- (child_inst, child_dom) in the same canonical clock group as (p, d), then
+-- MOD_M::set_clk_<d>(s) propagates directly to those children, and create_model()
+-- omits all covered descendant calls. 100% sound for multi-clock / CDC designs.
+computeHierarchicalSetClk :: SBMap -> SBId -> [SimCCClockGroup]
+                          -> ( M.Map SBId (M.Map ClockDomain [(AId, ClockDomain)])
+                             , S.Set (String, ClockDomain) )
+computeHierarchicalSetClk sb_map top_id clk_groups =
+  let -- Map instance path ("" for top, "a.b" for top.a.b) -> SBId
+      collectInsts prefix sbid =
+        case M.lookup sbid sb_map of
+          Nothing -> []
+          Just sb ->
+            let subs = [ (if null prefix then s else prefix ++ "." ++ s, csbid)
+                       | (csbid, cid, _) <- sb_state sb
+                       , let s = getIdString cid ]
+            in (prefix, sbid) : concatMap (uncurry collectInsts) subs
+      allInstPairs = collectInsts "" top_id
+      modInstsMap = M.fromListWith (++) [ (sbid, [path]) | (path, sbid) <- allInstPairs ]
+
+      -- Split "a.b.c" -> ("a.b", "c"), "c" -> ("", "c")
+      splitParentChild p =
+        case break (== '.') (reverse p) of
+          (revC, [])        -> ("", reverse revC)
+          (revC, _ : revP)  -> (reverse revP, reverse revC)
+
+      -- Index clk_groups: (instPath, dom) -> gid, and (parentPath, gid) -> Set (childName, childDom)
+      addGroup (idMap, pcMap) (gid, SimCCClockGroup _ instDoms) =
+        foldl' (\(im, pm) (aid, dom) ->
+                  let p = getIdQualString aid
+                      im' = M.insert (p, dom) gid im
+                      pm' = if null p
+                            then pm
+                            else let (pp, cn) = splitParentChild p
+                                 in M.insertWith S.union (pp, gid) (S.singleton (cn, dom)) pm
+                  in (im', pm'))
+               (idMap, pcMap)
+               instDoms
+      (instDomToGid, parentGidToChildren) =
+        foldl' addGroup (M.empty, M.empty) (zip [(0 :: Int)..] clk_groups)
+
+      -- For each non-primitive module M, compute ClockDomain -> [(childAId, childDom)]
+      propForMod sb =
+        let m = sb_id sb
+            insts = M.findWithDefault [] m modInstsMap
+            childNameToAId = M.fromList [ (getIdString cid, cid) | (_, cid, _) <- sb_state sb ]
+            -- Assign each (childName, childDom) to at most one parent dom (avoid duplicate calls)
+            step (claimed, acc) dom =
+              case insts of
+                [] -> (claimed, acc)
+                _  ->
+                  let mgids = map (\p -> M.lookup (p, dom) instDomToGid) insts
+                  in if all isJust mgids
+                     then let childSets = [ M.findWithDefault S.empty (p, fromJust mg) parentGidToChildren
+                                          | (p, mg) <- zip insts mgids ]
+                              common = case childSets of
+                                         []     -> S.empty
+                                         (s:ss) -> foldl' S.intersection s ss
+                              fresh = S.difference common claimed
+                              validPairs = [ (cid, cdom)
+                                           | (cn, cdom) <- S.toList fresh
+                                           , Just cid <- [M.lookup cn childNameToAId] ]
+                          in if null validPairs
+                             then (claimed, acc)
+                             else (S.union claimed fresh, M.insert dom validPairs acc)
+                     else (claimed, acc)
+        in snd (foldl' step (S.empty, M.empty) (sb_domains sb))
+
+      clkPropMap = M.fromList
+        [ (sb_id sb, pm)
+        | sb <- M.elems sb_map
+        , not (isPrimBlock (sb_id sb))
+        , let pm = propForMod sb
+        , not (M.null pm) ]
+
+      -- All (childPath, childDom) covered by a parent instance's propagated set_clk_<parentDom>
+      coveredSet = S.fromList
+        [ (childPath, cdom)
+        | (parentPath, parentSBId) <- allInstPairs
+        , Just domMap <- [M.lookup parentSBId clkPropMap]
+        , (pdom, children) <- M.toList domMap
+        , M.member (parentPath, pdom) instDomToGid
+        , (cid, cdom) <- children
+        , let cn = getIdString cid
+        , let childPath = if null parentPath then cn else parentPath ++ "." ++ cn
+        ]
+  in (clkPropMap, coveredSet)
+
 -- Test if a SimCCBlock or SimCCFn calls a foreign function
 fnCallsForeignFn :: SimCCFn -> Bool
 fnCallsForeignFn fn = (any makesForeignCall (sf_body fn))
@@ -203,13 +297,16 @@ schedCallsForeignFn sched = fnCallsForeignFn (sched_fn sched)
 -- Convert the block for a module into .cxx and .h files
 convertModuleBlock :: Flags -> SBMap -> ForeignFuncMap ->
                        M.Map SBId (M.Map (Bool,AId) ClockDomain) ->
-                       M.Map SBId (S.Set AId) -> S.Set String -> SBId ->
+                       M.Map SBId (S.Set AId) ->
+                       M.Map SBId (M.Map ClockDomain [(AId, ClockDomain)]) ->
+                       S.Set String -> SBId ->
                        (String -> BB.Builder -> IO String)-> SimCCBlock ->
                        IO [String]
-convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused_set top_blk writeFileC sb = do
+convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map clk_prop_map reused_set top_blk writeFileC sb = do
     let name = sb_name sb
         dom_map = M.findWithDefault M.empty (sb_id sb) clk_map
         wide_defs = M.findWithDefault S.empty (sb_id sb) wdef_mod_map
+        clk_prop_dom_map = M.findWithDefault M.empty (sb_id sb) clk_prop_map
         wdef_inst_map = if S.null wide_defs then M.empty else M.singleton "" wide_defs
         uses_foreign_fn = blockCallsForeignFn sb
         is_top = (sb_id sb) == top_blk
@@ -222,7 +319,7 @@ convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused_set top_blk w
 
         -- method definitions (for the CXX file)
         (method_defs, state) =
-            runState (simCCBlockToClassDefinition sb_map wdef_mod_map dom_map sb)
+            runState (simCCBlockToClassDefinition sb_map wdef_mod_map clk_prop_dom_map dom_map sb)
                      (initialState ff_map wdef_inst_map (unSpecTo flags))
         lit_defs = mkLiteralDecls (literals state)
         str_defs = mkStringDecls (M.toList (str_map state))
@@ -240,10 +337,23 @@ convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused_set top_blk w
 convertSchedules :: Flags -> TimeInfo -> SBId ->
                     (Maybe String) -> (Maybe String) ->
                     SBMap -> ForeignFuncMap -> M.Map String (S.Set AId) ->
+                    S.Set (String, ClockDomain) ->
                     [SimCCSched] -> [SimCCClockGroup] -> SimCCGateInfo ->
                     (String -> BB.Builder -> IO String) -> IO [String]
 convertSchedules flags creation_time top_id def_clk def_rst sb_map ff_map
-                 wdef_map scheds clk_groups gate_info writeFileC = do
+                 wdef_map covered_clk_insts scheds clk_groups gate_info writeFileC = do
+    mSplitEnv <- lookupEnv "BSC_SPLIT_MODEL_PARTS"
+    let (explicitParts, splitThreshold) =
+          case mSplitEnv >>= readMaybe of
+            Just n  -> (Just n, if n > 1 then 200 else maxBound)
+            Nothing -> (Nothing, 4000)
+        chooseParts fn =
+          let nStmts = length (sf_body fn)
+          in case explicitParts of
+               Just n | n <= 1 -> 1
+               Just n | nStmts >= splitThreshold -> n
+               Nothing | nStmts >= splitThreshold -> min 32 (max 8 (nStmts `div` 4000))
+               _ -> 1
     let ids      = []
         top_blk  = lookupSB sb_map top_id
         top_inst = (modName top_blk) ++ "_instance"
@@ -320,12 +430,36 @@ convertSchedules flags creation_time top_id def_clk def_rst sb_map ff_map
                             (block $ [ inst `assign` mkNULL ])
                    ]
 
-        -- definitions of the schedule functions
-        (sch_fn_lists,state) =
-            runState (mapM (simCCScheduleToFunctionDefinition top_blk) scheds)
+        -- definitions of the schedule functions (splitting huge schedules across
+        -- model_<top>_part_<i>.cxx translation units for parallel C++ compilation)
+        allSchedFns = concat [ sched_fn s : maybe [] (:[]) (sched_after_fn s) | s <- scheds ]
+        splitDecisions = [ (fn, chooseParts fn) | fn <- allSchedFns ]
+        anySplit = any ((> 1) . snd) splitDecisions
+        (splitStructs, splitWrappers, splitPartsRaw) =
+            foldl' (\(ss, ws, ps) (fn, k) ->
+                      if k > 1
+                      then let (st, wr, parts) = simCCScheduleSplit top_blk k fn
+                           in (ss ++ [st], ws ++ [wr], ps ++ parts)
+                      else (ss, ws, ps))
+                   ([], [], [])
+                   splitDecisions
+        unsplitScheds = [ s | s <- scheds
+                        , chooseParts (sched_fn s) <= 1
+                        , maybe True (\f -> chooseParts f <= 1) (sched_after_fn s) ]
+        -- If a SimCCSched has one fn split and the other unsplit, convert the unsplit fn normally
+        unsplitExtraFns = [ fn | s <- scheds
+                          , not (chooseParts (sched_fn s) <= 1 &&
+                                 maybe True (\f -> chooseParts f <= 1) (sched_after_fn s))
+                          , fn <- sched_fn s : maybe [] (:[]) (sched_after_fn s)
+                          , chooseParts fn <= 1 ]
+        unsplitDummyScheds = [ SimCCSched (sched_clock (head scheds)) True fn Nothing
+                             | fn <- unsplitExtraFns ]
+        (sch_fn_lists, state) =
+            runState (mapM (simCCScheduleToFunctionDefinition top_blk) (unsplitScheds ++ unsplitDummyScheds))
                      (initialState ff_map wdef_map (unSpecTo flags))
         sched_fns = [comment "Schedule functions" (blankLines 1)] ++
-                    concat sch_fn_lists
+                    concat sch_fn_lists ++
+                    splitWrappers
 
         -- wide literals used in the methods
         meth_lits = mkLiteralDecls (literals state)
@@ -365,10 +499,12 @@ convertSchedules flags creation_time top_id def_clk def_rst sb_map ff_map
         -- calls for setting up initial reset
         setup_reset = stmt $ (var "bk_use_default_reset") `cCall` [ var "sim_hdl" ]
 
-        -- calls for setting clock names
+        -- calls for setting clock names (omitting descendants already covered by hierarchical set_clk)
         set_clk_name grp =
           let name = mkClkName (aclock_osc (grp_canonical grp))
-          in map (helper name) (grp_instances grp)
+              uncovered = [ p | p@(aid, dom) <- grp_instances grp
+                              , not (S.member (getIdQualString aid, dom) covered_clk_insts) ]
+          in map (helper name) uncovered
           where helper nm (aid,dom) =
                   let fn   = mkSetClkFnName dom
                       -- given an Id which has an empty base and possibly an
@@ -559,24 +695,54 @@ convertSchedules flags creation_time top_id def_clk def_rst sb_map ff_map
                       top_backing ++ [ vcd_hdr_def, vcd_def ]
 
         fname = "model_" ++ (modName top_blk)
+        sched_h_name = mkHName Nothing "" (fname ++ "_sched")
+        sched_includes = if anySplit then [cpp_include sched_h_name] else []
 
-    mkCxxAndH flags sb_map fname uses_foreign False
-              ( ids
-              , (model_includes ++ class_decl ++ new_fn_decl)
-              , (kernel_includes ++
-                 meth_lits ++
-                 str_lits ++
-                 gate_lits ++
-                 ctor_def ++
-                 new_fn_def ++
-                 sched_fns ++
-                 model_methods ++
-                 version_methods ++
-                 dump_methods ++
-                 vcd_methods
-                )
-              )
-              writeFileC
+    base_names <- mkCxxAndH flags sb_map fname uses_foreign False
+                  ( ids
+                  , (model_includes ++ class_decl ++ new_fn_decl)
+                  , (kernel_includes ++
+                     sched_includes ++
+                     meth_lits ++
+                     str_lits ++
+                     gate_lits ++
+                     ctor_def ++
+                     new_fn_def ++
+                     sched_fns ++
+                     model_methods ++
+                     version_methods ++
+                     dump_methods ++
+                     vcd_methods
+                    )
+                  )
+                  writeFileC
+    if not anySplit
+      then return base_names
+      else do
+        let sched_h_frags =
+              [ cpp_include "bluesim_primitives.h"
+              , cpp_include (mkHName Nothing "" fname)
+              , blankLines 1
+              ] ++ splitStructs
+            sched_h_contents = renderCCFragment $ program
+              [ protect_header (fname ++ "_sched") sched_h_frags ]
+        sched_h_rel <- writeFileC sched_h_name sched_h_contents
+        let emitPart (partIdx, (_, chunkStmts, partConv)) = do
+              let (partDef, pState) =
+                    runState partConv (initialState ff_map wdef_map (unSpecTo flags))
+                  pLits = mkLiteralDecls (literals pState)
+                  pStrs = mkStringDecls (M.toList (str_map pState))
+                  pForeign = fnCallsForeignFn (SimCCFn "" [] Nothing chunkStmts)
+                  pIncludes = [ cpp_include "bluesim_primitives.h"
+                              , cpp_include (mkHName Nothing "" fname)
+                              , cpp_include sched_h_name ]
+                              ++ (if pForeign then [cpp_include "imported_BDPI_functions.h"] else [])
+                              ++ [ blankLines 1 ]
+                  pName = mkCxxName Nothing "" (fname ++ "_part_" ++ show partIdx)
+                  pBuilder = renderCCFragment $ program (pIncludes ++ pLits ++ pStrs ++ [partDef])
+              writeFileC pName pBuilder
+        part_names <- parMapIO emitPart (zip [(0 :: Int)..] splitPartsRaw)
+        return $ base_names ++ [sched_h_rel] ++ part_names
 
 -- Some literals cannot be written inline in the generated C, so they are
 -- declared as separate variables at the beginning of the file.

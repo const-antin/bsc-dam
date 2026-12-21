@@ -22,6 +22,7 @@ module SimCCBlock( SBId
                  , simCCBlockToClassDeclaration
                  , simCCBlockToClassDefinition
                  , simCCScheduleToFunctionDefinition
+                 , simCCScheduleSplit
                  , moduleType
                  , clockType
                  , get_rule_fns
@@ -1533,12 +1534,14 @@ setClkFnProto scope dom =
   in  function void (mkVar (prefix ++ fn_name))
                     [ptr . constant . CCSyntax.char $ (mkVar "s")]
 
-setClkFnDef :: Maybe String -> ClockDomain -> CCFragment
-setClkFnDef scope dom =
+setClkFnDef :: Maybe String -> [(AId, ClockDomain)] -> ClockDomain -> CCFragment
+setClkFnDef scope child_calls dom =
   let def_name = mkClkDefName dom
       handle = (var "bk_get_or_define_clock") `cCall` [var "sim_hdl", var "s"]
       def_assign = (mkVar def_name) `assign` handle
-  in  define (setClkFnProto scope dom) (block [def_assign])
+      prop_stmts = [ stmt $ ((aInstIdToC child_aid) `cDot` (mkSetClkFnName child_dom)) `cCall` [var "s"]
+                   | (child_aid, child_dom) <- child_calls ]
+  in  define (setClkFnProto scope dom) (block (def_assign : prop_stmts))
 
 -- Functions used for generating the dump() methods for a SimCCBlock
 dumpFnProto :: Maybe String -> Bool -> String -> CCFragment
@@ -1771,9 +1774,10 @@ symOrd (str1,sym1) (str2,sym2) =
               GT -> GT
 
 simCCBlockToClassDefinition :: SBMap -> M.Map SBId (S.Set AId) ->
+                               M.Map ClockDomain [(AId, ClockDomain)] ->
                                M.Map (Bool,AId) ClockDomain ->
                                SimCCBlock -> StmtsConv
-simCCBlockToClassDefinition sb_map wdef_mod_map sch_map sb =
+simCCBlockToClassDefinition sb_map wdef_mod_map clk_prop_dom_map sch_map sb =
   do let has_mod_segs = any (\(mcd, _) -> isNothing mcd) (sb_rules sb)
          collectDescWDefs prefix cur_sb =
              concat [ let inst_s = getIdString inst_id
@@ -1870,7 +1874,8 @@ simCCBlockToClassDefinition sb_map wdef_mod_map sch_map sb =
              map (simFnToStaticCDefinition (pfxMod ++ (sb_name sb)))
                  (filterOutputResets (sb_resetSources sb) (sb_resets sb))
      let set_rst_fns = map (setResetFnDef scope) (sb_outputResets sb)
-     let set_clk_fns = map (setClkFnDef scope) (sb_domains sb)
+     let set_clk_fns = map (\dom -> setClkFnDef scope (M.findWithDefault [] dom clk_prop_dom_map) dom)
+                           (sb_domains sb)
 
      -- ----------------------
      -- Symbol init routines
@@ -2179,6 +2184,83 @@ simCCScheduleToFunctionDefinition top ssched =
        (Just f) -> do fn2 <- schedFnToCDef f
                       return [fn1,fn2]
        Nothing  -> return [fn1]
+
+-- Split a large schedule SimCCFn into a SCHED_CTX_<name> struct (holding all
+-- top-level local SFSDef variables plus simHdl and INST_top&), a thin wrapper
+-- static function in model_<top>.cxx, and K independent member-function chunks
+-- (each runnable in its own translation unit model_<top>_part_<i>.cxx).
+simCCScheduleSplit :: SimCCBlock -> Int -> SimCCFn
+                   -> (CCFragment, CCFragment, [(Int, [SimCCFnStmt], StmtConv)])
+simCCScheduleSplit top numParts (SimCCFn name _ _ stmts) =
+  let ctxName = "SCHED_CTX_" ++ name
+      topTy = moduleType top []
+      topModName = pfxMod ++ fst (sb_naming_fn top [])
+      -- Lift top-level SFSDef statements into SCHED_CTX fields
+      liftStmt (SFSDef isPort (ty, aid) Nothing) =
+          (Just (isPort, ty, aid), Nothing)
+      liftStmt (SFSDef isPort (ty, aid) (Just expr)) =
+          (Just (isPort, ty, aid), Just (SFSAssign isPort aid expr))
+      liftStmt s = (Nothing, Just s)
+      (mDecls, mBody) = unzip (map liftStmt stmts)
+      ctxDecls = catMaybes mDecls
+      bodyStmts = catMaybes mBody
+      wdata_fn = [ aid | (_, ty, aid) <- ctxDecls, wideDataType ty ]
+
+      -- Split bodyStmts into k non-empty chunks
+      totalStmts = length bodyStmts
+      k = max 1 (min numParts totalStmts)
+      chunkSize = (totalStmts + k - 1) `div` k
+      splitChunks [] = []
+      splitChunks xs = let (c, rest) = splitAt chunkSize xs in c : splitChunks rest
+      chunks = zip [0 :: Int ..] (splitChunks bodyStmts)
+
+      -- Context struct fields & constructor
+      simHdlField = decl $ (userType "tSimStateHdl") (mkVar "simHdl")
+      instTopField = decl $ reference . topTy $ mkVar "INST_top"
+      defFields = [ decl $ (aTypeToCType ty) (if isPort then aPortIdToCLval aid else aDefIdToCLval aid)
+                  | (isPort, ty, aid) <- ctxDecls ]
+      wideCtorInits = [ (if isPort then aPortIdToC aid else aDefIdToC aid)
+                          `cCall` [mkUInt32 (aSize ty), mkBool False]
+                      | (isPort, ty, aid) <- ctxDecls
+                      , wideDataType ty ]
+      ctorInits = [ (var "simHdl") `cCall` [var "s"]
+                  , (var "INST_top") `cCall` [var "t"] ] ++ wideCtorInits
+      ctxCtor = define (ctor (mkVar ctxName)
+                             [ (userType "tSimStateHdl") (mkVar "s")
+                             , reference . topTy $ mkVar "t" ])
+                       (block []) `withInits` ctorInits
+      partProtos = [ decl $ function void (mkVar ("part_" ++ show idx)) []
+                   | (idx, _) <- chunks ]
+      ctxStruct = c_class ctxName Nothing
+                    [ public ([simHdlField, instTopField] ++ defFields ++ [ctxCtor] ++ partProtos) ]
+
+      -- Thin wrapper in model_<top>.cxx
+      c_args = [ (userType "tSimStateHdl") (mkVar "simHdl")
+               , (ptr . void) (mkVar "instance_ptr") ]
+      instPtrTy = ptrType (classType topModName)
+      topDecl = decl . reference . topTy $
+                  (mkVar "INST_top") `assign` (cDeref (cCast instPtrTy (var "instance_ptr")))
+      ctxVar = construct ((mkVar "ctx") `ofType` (classType ctxName))
+                         [var "simHdl", var "INST_top"]
+      partCalls = [ stmt $ ((var "ctx") `cDot` ("part_" ++ show idx)) `cCall` []
+                  | (idx, _) <- chunks ]
+      wrapperFn = static $ define (function void (mkVar name) c_args)
+                                  (block ([topDecl, ctxVar] ++ partCalls))
+
+      -- Per-chunk member function builder
+      mkPartConv idx chunkStmts = do
+        setFuncWData wdata_fn
+        setFuncArgs []
+        cStmts <- mapM simFnStmtToCStmt chunkStmts
+        has_copies <- gets copied_args
+        let free_copies = if has_copies
+                          then [ stmt $ (var "delete_arg_copies") `cCall` [] ]
+                          else []
+        clearHasCopiedArg
+        return $ define (function void (mkVar (ctxName ++ "::part_" ++ show idx)) [])
+                        (block (cStmts ++ free_copies))
+      partConvs = [ (idx, chunkStmts, mkPartConv idx chunkStmts) | (idx, chunkStmts) <- chunks ]
+  in (ctxStruct, wrapperFn, partConvs)
 
 
 -- ========================
