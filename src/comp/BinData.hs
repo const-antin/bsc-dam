@@ -51,12 +51,13 @@ import IntLit
 import Undefined
 import Prim hiding(PrimArg(..))
 
-import Util(Hash, hashInit, nextHashByte, showHash)
+import Util(Hash(..), showHash)
 
 import Control.Monad(replicateM, when)
 import Data.Array.Base(unsafeRead, unsafeWrite)
 import Data.Array.IArray()
-import Data.Array.IO(IOArray, newArray_)
+import Data.Array.IO(IOArray, IOUArray, newArray_)
+import Data.Array.Unsafe(unsafeFreeze)
 import Data.Array.Unboxed
 import Data.Bits
 import Data.IORef
@@ -151,7 +152,6 @@ data BinReader = BinReader
   , brPtr           :: !(Ptr Word8)
   , brLen           :: !Int
   , brPos           :: !(Ptr Int)
-  , brHash          :: !(Maybe (IORef Hash))
   }
 
 -- We don't use Id as a key since the Eq instance for Id only
@@ -338,13 +338,7 @@ getB = In $ \br -> do
     else do
       !b <- peekByteOff (brPtr br) pos
       poke posPtr (pos + 1)
-      case brHash br of
-        Nothing -> return b
-        Just hRef -> do
-          h <- readIORef hRef
-          let !h' = nextHashByte h b
-          writeIORef hRef h'
-          return b
+      return b
 
 {-# INLINE getBS #-}
 getBS :: Int -> In BS.ByteString
@@ -356,14 +350,7 @@ getBS !n = In $ \br -> do
     then internalError "BinData.getBS: unexpected end of byte stream"
     else do
       poke posPtr end
-      let !slice = BS.take n (BS.drop pos (brBS br))
-      case brHash br of
-        Nothing -> return slice
-        Just hRef -> do
-          h0 <- readIORef hRef
-          let !h' = BS.foldl' nextHashByte h0 slice
-          writeIORef hRef h'
-          return slice
+      return $! BS.take n (BS.drop pos (brBS br))
 
 -- get an Int value (between 0 and 255)
 {-# INLINE getI #-}
@@ -377,91 +364,56 @@ getPos :: In Int
 getPos = In $ \br -> peek (brPos br)
 
 -- ------------------------------------------------------------------
--- The Shared typeclass simplifies the process of creating shared
--- structures in the output byte stream.
+-- Direct pointer-based shared-table reader (avoids Shared dictionary passing,
+-- (idx, undefined) tuple allocation, and monadic bind overhead on hot lookups).
 
-class Shared k v | v -> k where
-  -- reserve an index for a new value (value is used only for its type)
-  newVal    :: In (Int,v)
-  -- record a value for its index once it is fully constructed
-  recordVal :: Int -> v -> In ()
-  -- get the value associated with a given index
-  lookupIdx :: Int -> In v
+growReadTable :: ReadTable v -> Int -> IO ()
+growReadTable tbl !cap = do
+  let !newCap = cap * 2
+  oldArr <- readIORef (rtArr tbl)
+  newArr <- newArray_ (0, newCap - 1)
+  let copyLoop !i
+        | i >= cap = return ()
+        | otherwise = do
+            v <- unsafeRead oldArr i
+            unsafeWrite newArr i v
+            copyLoop (i + 1)
+  copyLoop 0
+  writeIORef (rtArr tbl) newArr
+  writeIORef (rtCap tbl) newCap
 
-mkNewVal :: (BinReader -> ReadTable v) -> In (Int,v)
-mkNewVal getTbl = In $ \br -> do
-  let !tbl = getTbl br
-  !n <- readIORef (rtNext tbl)
-  !cap <- readIORef (rtCap tbl)
-  when (n >= cap) $ do
-    let !newCap = cap * 2
-    oldArr <- readIORef (rtArr tbl)
-    newArr <- newArray_ (0, newCap - 1)
-    let copyLoop !i
-          | i >= cap = return ()
-          | otherwise = do
-              v <- unsafeRead oldArr i
-              unsafeWrite newArr i v
-              copyLoop (i + 1)
-    copyLoop 0
-    writeIORef (rtArr tbl) newArr
-    writeIORef (rtCap tbl) newCap
-  writeIORef (rtNext tbl) (n + 1)
-  return (n, undefined)
+readSharedTbl :: (BinReader -> ReadTable v) -> In v -> In v
+readSharedTbl getTbl (In readV) = In (readSharedRaw getTbl readV)
 
-mkRecordVal :: (BinReader -> ReadTable v) -> Int -> v -> In ()
-mkRecordVal getTbl !idx !v = In $ \br -> do
-  arr <- readIORef (rtArr (getTbl br))
-  unsafeWrite arr idx v
-
-mkLookupIdx :: (BinReader -> ReadTable v) -> Int -> In v
-mkLookupIdx getTbl !idx = In $ \br -> do
-  let !tbl = getTbl br
-  !n <- readIORef (rtNext tbl)
-  if idx < 0 || idx >= n
-    then internalError $ "BinData.lookupIdx: invalid index " ++ show idx
+readSharedRaw :: (BinReader -> ReadTable v) -> (BinReader -> IO v) -> BinReader -> IO v
+readSharedRaw getTbl readV br = do
+  let !posPtr = brPos br
+  !pos <- peek posPtr
+  if pos >= brLen br
+    then internalError "BinData.readShared: unexpected end of byte stream"
     else do
-      arr <- readIORef (rtArr tbl)
-      unsafeRead arr idx
-
-{-# INLINE readShared #-}
-readShared :: (Bin a, Shared k a) => In a
-readShared = do tag <- getI
-                case tag of
-                  0 -> do (idx, dummy) <- newVal
-                          v <- readBytes
-                          recordVal idx (v `asTypeOf` dummy)
-                          return v
-                  1 -> do idx <- readBytes
-                          lookupIdx idx
-                  n -> internalError $ "BinData.readShared: invalid tag " ++ (show tag)
-
--- actual Shared instance definitions
-
-instance Shared FString FString where
-  newVal    = mkNewVal brStringTable
-  recordVal = mkRecordVal brStringTable
-  lookupIdx = mkLookupIdx brStringTable
-
-instance Shared IdKey Id where
-  newVal    = mkNewVal brIdTable
-  recordVal = mkRecordVal brIdTable
-  lookupIdx = mkLookupIdx brIdTable
-
-instance Shared Position Position where
-  newVal    = mkNewVal brPositionTable
-  recordVal = mkRecordVal brPositionTable
-  lookupIdx = mkLookupIdx brPositionTable
-
-instance Shared TypeKey Type where
-  newVal    = mkNewVal brTypeTable
-  recordVal = mkRecordVal brTypeTable
-  lookupIdx = mkLookupIdx brTypeTable
-
-instance Shared ITypeKey IType where
-  newVal    = mkNewVal brITypeTable
-  recordVal = mkRecordVal brITypeTable
-  lookupIdx = mkLookupIdx brITypeTable
+      !tag <- peekByteOff (brPtr br) pos :: IO Word8
+      poke posPtr (pos + 1)
+      let !tbl = getTbl br
+      case tag of
+        1 -> do
+          !idx <- readIntRaw br
+          !n <- readIORef (rtNext tbl)
+          if idx < 0 || idx >= n
+            then internalError $ "BinData.lookupIdx: invalid index " ++ show idx
+            else do
+              arr <- readIORef (rtArr tbl)
+              unsafeRead arr idx
+        0 -> do
+          !n <- readIORef (rtNext tbl)
+          !cap <- readIORef (rtCap tbl)
+          when (n >= cap) $ growReadTable tbl cap
+          writeIORef (rtNext tbl) (n + 1)
+          v <- readV br
+          arr <- readIORef (rtArr tbl)
+          unsafeWrite arr n v
+          return v
+        _ -> internalError $ "BinData.readShared: invalid tag " ++ show tag
 
 -- ------------------------------------------------------------------
 -- The Bin typeclass defines automatic conversions to/from a
@@ -500,6 +452,59 @@ instance Bin Double where
                     toBin m; toBin n
   readBytes = do m <- fromBin; n <- fromBin; return (encodeFloat m n)
 
+readIntRaw :: BinReader -> IO Int
+readIntRaw br = do
+    let !posPtr = brPos br
+        !len = brLen br
+        !ptr = brPtr br
+    !pos0 <- peek posPtr
+    go ptr len posPtr pos0 0
+  where
+    go :: Ptr Word8 -> Int -> Ptr Int -> Int -> Int -> IO Int
+    go !ptr !len !posPtr !pos !acc
+      | pos >= len = internalError "BinData.Bin(Int).readBytes: unexpected end of byte stream"
+      | otherwise = do
+          !b <- peekByteOff ptr pos :: IO Word8
+          let !pos' = pos + 1
+          if b == endPos
+            then do poke posPtr pos'; return acc
+            else if b == endNeg
+                   then do poke posPtr pos'; return (-acc)
+                   else go ptr len posPtr pos' (acc * 254 + fromIntegral b)
+
+readIntegerRaw :: BinReader -> IO Integer
+readIntegerRaw br = do
+    let !posPtr = brPos br
+        !len = brLen br
+        !ptr = brPtr br
+    !pos0 <- peek posPtr
+    goSmall ptr len posPtr pos0 0 0
+  where
+    goSmall :: Ptr Word8 -> Int -> Ptr Int -> Int -> Int -> Int -> IO Integer
+    goSmall !ptr !len !posPtr !pos !digits !acc
+      | pos >= len = internalError "BinData.Bin(Integer).readBytes: unexpected end of byte stream"
+      | otherwise = do
+          !b <- peekByteOff ptr pos :: IO Word8
+          let !pos' = pos + 1
+          if b == endPos
+            then do poke posPtr pos'; return $! toInteger acc
+            else if b == endNeg
+                   then do poke posPtr pos'; return $! toInteger (-acc)
+                   else if digits < (7 :: Int)
+                          then goSmall ptr len posPtr pos' (digits + 1) (acc * 254 + fromIntegral b)
+                          else goBig ptr len posPtr pos' (toInteger acc * baseI + toInteger b)
+    goBig :: Ptr Word8 -> Int -> Ptr Int -> Int -> Integer -> IO Integer
+    goBig !ptr !len !posPtr !pos !acc
+      | pos >= len = internalError "BinData.Bin(Integer).readBytes: unexpected end of byte stream"
+      | otherwise = do
+          !b <- peekByteOff ptr pos :: IO Word8
+          let !pos' = pos + 1
+          if b == endPos
+            then do poke posPtr pos'; return acc
+            else if b == endNeg
+                   then do poke posPtr pos'; return (-acc)
+                   else goBig ptr len posPtr pos' (acc * baseI + toInteger b)
+
 instance Bin Int where
   {-# INLINE writeBytes #-}
   writeBytes !i
@@ -509,27 +514,7 @@ instance Bin Int where
         let (q, r) = quotRem i 254
         in putB (fromIntegral q) >> putB (fromIntegral r) >> putB endPos
     | otherwise = writeBytes (toInteger i)
-  {-# INLINE readBytes #-}
-  readBytes = In $ \br ->
-    case brHash br of
-      Just _ -> unIn (fromInteger <$> (readBytes :: In Integer)) br
-      Nothing -> do
-        let !posPtr = brPos br
-            !len = brLen br
-            !ptr = brPtr br
-            go !pos !acc =
-              if pos >= len
-                then internalError "BinData.Bin(Int).readBytes: unexpected end of byte stream"
-                else do
-                  b <- peekByteOff ptr pos :: IO Word8
-                  let !pos' = pos + 1
-                  if b == endPos
-                    then do poke posPtr pos'; return acc
-                    else if b == endNeg
-                           then do poke posPtr pos'; return (-acc)
-                           else go pos' (acc * 254 + fromIntegral b)
-        !pos0 <- peek posPtr
-        go pos0 (0 :: Int)
+  readBytes = In readIntRaw
 
 instance Bin Integer where
   writeBytes i
@@ -540,47 +525,7 @@ instance Bin Integer where
     where emit 0 bs = bs
           emit n bs = let (q, r) = quotRem n baseI
                       in emit q (fromInteger r : bs)
-  {-# INLINE readBytes #-}
-  readBytes = In $ \br ->
-    case brHash br of
-      Just _ -> unIn (loopBig 0) br
-      Nothing -> do
-        let !posPtr = brPos br
-            !len = brLen br
-            !ptr = brPtr br
-            -- Fast unboxed Int path for <= 7 base-254 digits (fits well within 64-bit Int)
-            goSmall !pos !digits !acc =
-              if pos >= len
-                then internalError "BinData.Bin(Integer).readBytes: unexpected end of byte stream"
-                else do
-                  b <- peekByteOff ptr pos :: IO Word8
-                  let !pos' = pos + 1
-                  if b == endPos
-                    then do poke posPtr pos'; return $! toInteger acc
-                    else if b == endNeg
-                           then do poke posPtr pos'; return $! toInteger (-acc)
-                           else if digits < (7 :: Int)
-                                  then goSmall pos' (digits + 1) (acc * 254 + fromIntegral b)
-                                  else goBig pos' (toInteger acc * baseI + toInteger b)
-            goBig !pos !acc =
-              if pos >= len
-                then internalError "BinData.Bin(Integer).readBytes: unexpected end of byte stream"
-                else do
-                  b <- peekByteOff ptr pos :: IO Word8
-                  let !pos' = pos + 1
-                  if b == endPos
-                    then do poke posPtr pos'; return acc
-                    else if b == endNeg
-                           then do poke posPtr pos'; return (-acc)
-                           else goBig pos' (acc * baseI + toInteger b)
-        !pos0 <- peek posPtr
-        goSmall pos0 0 (0 :: Int)
-    where loopBig !n = do b <- getB
-                          if b == endNeg
-                           then return (-n)
-                           else if b == endPos
-                                 then return n
-                                 else loopBig (n * baseI + toInteger b)
+  readBytes = In readIntegerRaw
 
 endNeg, endPos :: Word8
 endNeg = 255
@@ -595,36 +540,92 @@ instance Bin Word32 where
     putB (fromIntegral ((shiftR x 8) .&. 255))
     putB (fromIntegral ((shiftR x 16) .&. 255))
     putB (fromIntegral ((shiftR x 24) .&. 255))
-  readBytes  = do b0 <- getB
-                  b1 <- getB
-                  b2 <- getB
-                  b3 <- getB
-                  return $! (fromIntegral b0)
-                        .|. (shiftL (fromIntegral b1) 8)
-                        .|. (shiftL (fromIntegral b2) 16)
-                        .|. (shiftL (fromIntegral b3) 24)
+  {-# INLINE readBytes #-}
+  readBytes = In $ \br -> do
+    let !posPtr = brPos br
+    !pos <- peek posPtr
+    if pos + 4 > brLen br
+      then internalError "BinData.Bin(Word32).readBytes: unexpected end of byte stream"
+      else do
+        let !ptr = brPtr br
+        b0 <- peekByteOff ptr pos       :: IO Word8
+        b1 <- peekByteOff ptr (pos + 1) :: IO Word8
+        b2 <- peekByteOff ptr (pos + 2) :: IO Word8
+        b3 <- peekByteOff ptr (pos + 3) :: IO Word8
+        poke posPtr (pos + 4)
+        return $! (fromIntegral b0)
+              .|. (shiftL (fromIntegral b1) 8)
+              .|. (shiftL (fromIntegral b2) 16)
+              .|. (shiftL (fromIntegral b3) 24)
+
+-- Fast direct-pointer reader for BitMatrix (UArray Int Word32) avoiding
+-- replicateM thunk chains and intermediate [Word32] list allocation.
+instance {-# OVERLAPPING #-} Bin (UArray Int Word32) where
+  writeBytes x = let (lo,hi) = bounds x
+                 in if (lo /= 0)
+                    then internalError "BinData.Bin(UArray Int Word32).writeBytes: not 0-indexed"
+                    else do toBin (toInteger (hi+1))
+                            mapM_ toBin (elems x)
+  readBytes = In $ \br -> do
+    !len <- readIntRaw br
+    if len <= 0
+      then return $ listArray (0, len - 1) []
+      else do
+        let !posPtr = brPos br
+        !pos0 <- peek posPtr
+        let !bytesNeeded = len * 4
+        if pos0 + bytesNeeded > brLen br
+          then internalError "BinData.Bin(UArray Int Word32).readBytes: unexpected end of byte stream"
+          else do
+            marr <- newArray_ (0, len - 1) :: IO (IOUArray Int Word32)
+            let !ptr = brPtr br
+                go :: Ptr Word8 -> Int -> Int -> Int -> IO ()
+                go !p !l !i !off
+                  | i >= l = return ()
+                  | otherwise = do
+                      b0 <- peekByteOff p off       :: IO Word8
+                      b1 <- peekByteOff p (off + 1) :: IO Word8
+                      b2 <- peekByteOff p (off + 2) :: IO Word8
+                      b3 <- peekByteOff p (off + 3) :: IO Word8
+                      let !w = (fromIntegral b0)
+                           .|. (shiftL (fromIntegral b1) 8)
+                           .|. (shiftL (fromIntegral b2) 16)
+                           .|. (shiftL (fromIntegral b3) 24)
+                      unsafeWrite marr i w
+                      go p l (i + 1) (off + 4)
+            go ptr len 0 pos0
+            poke posPtr (pos0 + bytesNeeded)
+            unsafeFreeze marr
 
 -- For list types, we use a representation
 -- where each non-nil element is given a 1 prefix and the
 -- nil element is represented by 0.  This is not as
 -- space-efficient as a length + bytes representation, but
 -- it has better laziness properties.
+readListRaw :: forall a. (BinReader -> IO a) -> BinReader -> IO [a]
+readListRaw readElem br = go (brPtr br) (brLen br) (brPos br) []
+  where
+    go :: Ptr Word8 -> Int -> Ptr Int -> [a] -> IO [a]
+    go !ptr !len !posPtr acc = do
+      !pos <- peek posPtr
+      if pos >= len
+        then internalError "BinData.Bin([a]).readBytes: unexpected end of byte stream"
+        else do
+          !tag <- peekByteOff ptr pos :: IO Word8
+          poke posPtr (pos + 1)
+          case tag of
+            0 -> return $! case acc of { [] -> []; _ -> reverse acc }
+            1 -> do x <- readElem br
+                    go ptr len posPtr (x : acc)
+            n -> internalError $ "BinData.Bin([a]).readBytes: " ++ show n
+
 instance {-# OVERLAPPABLE #-} (Bin a) => Bin [a] where
   {-# INLINE writeBytes #-}
   writeBytes = go
     where
       go []     = putB 0
       go (x:xs) = putB 1 >> toBin x >> go xs
-  {-# INLINE readBytes #-}
-  readBytes = go []
-    where
-      go acc = do
-        i <- getI
-        case i of
-          0 -> return (reverse acc)
-          1 -> do x <- fromBin
-                  go (x : acc)
-          n -> internalError $ "BinData.Bin([a]).readBytes: " ++ show n
+  readBytes = In (readListRaw (unIn fromBin))
 
 -- For array types, we use a length + values representation
 instance {-# OVERLAPPABLE #-} (IArray arr a, Ix i, Num i, Integral i, Bin a) => Bin (arr i a) where
@@ -681,11 +682,11 @@ instance (Bin a, Bin b) => Bin (Either a b) where
 
 instance (Ord a, Bin a, Bin b) => Bin (M.Map a b) where
     writeBytes omap = toBin (M.toList omap)
-    readBytes       = do { ms <- fromBin; return (M.fromList ms) }
+    readBytes       = do { ms <- fromBin; return (M.fromDistinctAscList ms) }
 
 instance (Ord a, Bin a) => Bin (S.Set a) where
     writeBytes set = toBin (S.toList set)
-    readBytes      = do { ss <- fromBin; return (S.fromList ss) }
+    readBytes      = do { ss <- fromBin; return (S.fromDistinctAscList ss) }
 
 -- ---------
 -- Bin Ids, Positions, etc.
@@ -695,7 +696,7 @@ instance Bin FString where
   readBytes = mkFString <$> readBytes
   -- FStrings are shared
   toBin s = writeShared bwStringCache s s
-  fromBin = readShared
+  fromBin = readSharedTbl brStringTable readBytes
 
 instance {-# OVERLAPPABLE #-} Bin String where
     writeBytes fs = do let bs = TES.encodeUtf8 $ TS.pack fs
@@ -720,7 +721,7 @@ instance Bin Position where
 
     -- Positions are shared
     toBin p = writeShared bwPositionCache p p
-    fromBin = readShared
+    fromBin = readSharedTbl brPositionTable readBytes
 
 instance Bin Id where
     writeBytes i = section "Id" $
@@ -737,7 +738,7 @@ instance Bin Id where
 
     -- Ids are shared
     toBin i = writeShared bwIdCache (id_key i) i
-    fromBin = readShared
+    fromBin = readSharedTbl brIdTable readBytes
 
 instance Bin IdProp where
     writeBytes IdPCanFire         = putI 0
@@ -1336,7 +1337,7 @@ instance Bin Type where
 
     -- Type is shared
     toBin t = writeShared bwTypeCache (type_key t) t
-    fromBin = readShared
+    fromBin = readSharedTbl brTypeTable readBytes
 
 instance Bin TyVar where
     writeBytes (TyVar i n k) = do toBin i; toBin n; toBin k
@@ -1443,7 +1444,7 @@ instance Bin IType where
 
     -- IType is shared
     toBin t = writeShared bwITypeCache (itype_key t) t
-    fromBin = readShared
+    fromBin = readSharedTbl brITypeTable readBytes
 
 instance Bin IKind where
     writeBytes IKStar        = do putI 0
@@ -1512,6 +1513,18 @@ encode x = unsafePerformIO $ do
   chunks <- readIORef chunksRef
   return (concatMap BS.unpack (reverse chunks))
 
+hashBytesPtr :: Ptr Word8 -> Int -> IO Hash
+hashBytesPtr !ptr !len = go ptr len 0 0 4000000063
+  where
+    go :: Ptr Word8 -> Int -> Int -> Word32 -> Word32 -> IO Hash
+    go !p !l !i !x !y
+      | i >= l = return (Hash x y)
+      | otherwise = do
+          !c <- peekByteOff p i :: IO Word8
+          let !y' = rotate x 5 + fromIntegral c
+              !x' = y + y' + 1442968193
+          go p l (i + 1) x' y'
+
 runIn :: In a -> BS.ByteString -> Bool -> (a, Int, String)
 runIn (In f) bs do_hash = unsafePerformIO $ do
   sTbl  <- newReadTable 4096
@@ -1519,16 +1532,16 @@ runIn (In f) bs do_hash = unsafePerformIO $ do
   pTbl  <- newReadTable 1024
   tTbl  <- newReadTable 512
   itTbl <- newReadTable 512
-  mHash <- if do_hash then Just <$> newIORef hashInit else return Nothing
   BSU.unsafeUseAsCStringLen bs $ \(cptr, len) ->
     alloca $ \posPtr -> do
       poke posPtr 0
-      let br = BinReader sTbl iTbl pTbl tTbl itTbl bs (castPtr cptr) len posPtr mHash
+      let !uptr = castPtr cptr
+          br = BinReader sTbl iTbl pTbl tTbl itTbl bs uptr len posPtr
       x <- f br
-      off <- peek posPtr
-      hstr <- case mHash of
-                Nothing   -> return ""
-                Just hRef -> showHash <$> readIORef hRef
+      !off <- peek posPtr
+      hstr <- if do_hash
+                then showHash <$> hashBytesPtr uptr off
+                else return ""
       return (x, off, hstr)
 
 decode :: (Bin a) => BS.ByteString -> a
