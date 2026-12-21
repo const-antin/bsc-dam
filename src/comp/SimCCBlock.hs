@@ -76,6 +76,8 @@ import Control.Monad(when)
 import Control.Monad.State.Strict(State, gets, modify')
 import Data.Char(toLower)
 import qualified Data.Map as Map
+import qualified Data.ByteString.Builder as BB
+import qualified Data.ByteString.Lazy.Char8 as BLC
 
 -- import Debug.Trace
 
@@ -212,6 +214,8 @@ data SimCCFnStmt = -- Bool is whether the var is a port (else a def)
                  | SFSOutputReset AId AExpr
                        -- calls the resetFn of the parent for the output reset
                        -- with the expr as the reset value
+                 | SFSParBatch [SimCCFnStmt]
+                       -- independent calls eligible for opt-in parallel execution
   deriving (Eq, Ord, Show)
 
 
@@ -230,6 +234,7 @@ defs_written (SFSAssignAction isPort aid _ _) = [(isPort, aid)]
 defs_written (SFSCond _ ts fs)                = (concatMap defs_written ts) ++
                                                 (concatMap defs_written fs)
 defs_written (SFSResets rs)                   = concatMap defs_written rs
+defs_written (SFSParBatch ss)                 = concatMap defs_written ss
 defs_written _                                = []
 
 -- List of Ids (in raw form) which are read in a function.
@@ -247,6 +252,7 @@ defs_read (SFSFunctionCall _ _ args) = concatMap aVars args
 defs_read (SFSResets stmts)          = concatMap defs_read stmts
 defs_read (SFSReturn (Just e))       = aVars e
 defs_read (SFSOutputReset _ e)       = aVars e
+defs_read (SFSParBatch ss)           = concatMap defs_read ss
 defs_read _                          = []
 
 -- Rename the Ids in a SimCCFnStmt based on an Id map
@@ -277,6 +283,7 @@ renameIds m (SFSFunctionCall o fn args) = SFSFunctionCall (mapId m o) fn (map (m
 renameIds m (SFSResets ss) = SFSResets (map (renameIds m) ss)
 renameIds m (SFSReturn (Just e)) = SFSReturn (Just (mapExpr m e))
 renameIds m (SFSOutputReset i e) = SFSOutputReset (mapId m i) (mapExpr m e)
+renameIds m (SFSParBatch ss) = SFSParBatch (map (renameIds m) ss)
 renameIds _ s = s
 
 -- A SimCCSched pairs a clock edge with the SimCCFns that should be
@@ -1297,6 +1304,17 @@ simFnStmtToCStmt (SFSOutputReset rstId expr) =
      let rstCall = stmt $ (var rstFn) `cCall` [var "parent", rst_expr]
      -- if the resetFn field is not set, then do nothing
      return $ if_cond (var rstFn) rstCall Nothing
+simFnStmtToCStmt (SFSParBatch calls) =
+  do c_calls <- mapM simFnStmtToCStmt calls
+     let n = length c_calls
+         cases = [ (mkUInt32 (toInteger i), [c, break_loop])
+                 | (i, c) <- zip [(0 :: Int)..] c_calls ]
+         sw = switch (var "__bsc_i") cases Nothing
+         swStr = BLC.unpack (BB.toLazyByteString (renderCCFragment sw))
+         runExpr = var ("__bsc_sim_pool_run(" ++ show n ++ ", [&](int __bsc_i) {\n" ++ swStr ++ "\n})")
+     return $ if_cond (cLe (var "__bsc_sim_pool_threads" `cCall` []) (mkUInt32 1))
+                      (block c_calls)
+                      (Just (stmt runExpr))
 
 -- helper func to convert an AAction to its condition and its CFunCall,
 -- for embedding in a larger CC statement
@@ -1765,6 +1783,8 @@ mkCtorInit task_id_set (aty@(ATBit sz),aid)
   | (S.member aid task_id_set)
                 = let val = ASInt defaultAId aty (ilHex (aaaa sz))
                   in  Just (aid,[val])
+  | getIdBaseString aid == "__bsc_dirty"
+                = Just (aid,[ASInt defaultAId aty (ilDec 3)])
   | otherwise   = Nothing
 mkCtorInit _ (aty@(ATTuple _),aid) =
   Just (aid, [ aNat (aSize aty) ])
@@ -2422,6 +2442,9 @@ instance PPrint SimCCFnStmt where
   pPrint d p (SFSOutputReset rstId val) =
     (text "assertOutputReset(" <>
      pPrint d 0 rstId <> text ", " <> pPrint d 0 val <> text ")")
+  pPrint d p (SFSParBatch stmts) =
+    (text "par_batch") $+$
+    (nest 2 (vsep (map (pPrint d 0) stmts)))
 
 instance PPrint SimCCSched where
   pPrint d p (SimCCSched clk edge fn blocks) =
@@ -2469,6 +2492,7 @@ instance NFData SimCCFnStmt where
   rnf (SFSResets stmts) = rnf stmts
   rnf (SFSReturn me) = rnf me
   rnf (SFSOutputReset id e) = rnf2 id e
+  rnf (SFSParBatch ss) = rnf ss
 
 instance NFData SimCCSched where
   rnf (SimCCSched clk pos fn aft) = rnf4 clk pos fn aft

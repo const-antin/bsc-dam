@@ -15,6 +15,7 @@ import Pragma
 import Prim
 import SimPrimitiveModules
 import Id
+import IntLit(ilDec)
 import Position(noPosition)
 import FStringCompat(mkFString, concatFString)
 import PreStrings(fsUnderscore, fsEmpty)
@@ -23,7 +24,7 @@ import Util
 import ParUtil(parMapNF)
 
 import Data.Maybe(mapMaybe, isJust, fromJust, fromMaybe, maybeToList)
-import Data.List(partition, nub, union, find, sortBy, sortOn, isPrefixOf)
+import Data.List(partition, nub, union, find, sortBy, sortOn, isPrefixOf, foldl')
 import qualified Data.Map as M
 import qualified Data.Set as S
 
@@ -220,6 +221,110 @@ simMakeCBlocks flags sim_system =
                            Nothing -> False
                        Nothing -> False
 
+      -- Compute bottom-up eligibility for:
+      -- (1) par_safe_mods: modules whose subtree has no foreign calls or system tasks
+      --     (safe for opt-in multi-threaded levelized execution under BSC_SIM_THREADS>1)
+      -- (2) dirty_eligible: pure state-driven modularized modules eligible for 100%
+      --     bit-exact activity-driven skipping (DEF___bsc_dirty).
+      isImpureExpr (AFunCall {}) = True
+      isImpureExpr (ATaskValue {}) = True
+      isImpureExpr (APrim _ _ _ args) = any isImpureExpr args
+      isImpureExpr (AMethCall _ _ _ args) = any isImpureExpr args
+      isImpureExpr (ANoInlineFunCall _ _ _ args) = any isImpureExpr args
+      isImpureExpr (ATuple _ es) = any isImpureExpr es
+      isImpureExpr (ATupleSel _ e _) = isImpureExpr e
+      isImpureExpr _ = False
+      isSafeDirtyTask fn = fn `elem`
+          [ "$display", "$displayb", "$displayh", "$displayo"
+          , "$write", "$writeb", "$writeh", "$writeo"
+          , "$finish", "$fatal", "$error", "$warning", "$info"
+          , "dollar_display", "dollar_displayb", "dollar_displayh", "dollar_displayo"
+          , "dollar_write", "dollar_writeb", "dollar_writeh", "dollar_writeo"
+          , "dollar_finish", "dollar_fatal", "dollar_error", "dollar_warning", "dollar_info"
+          ]
+      isImpureAct (AFCall {}) = True
+      isImpureAct (ATaskAction {}) = True
+      isImpureAct (ACall _ _ args) = any isImpureExpr args
+      isDirtyImpureAct (AFCall aid fn isC args _) =
+          isC ||
+          (not (isSafeDirtyTask fn) && not (isSafeDirtyTask (getIdBaseString aid))) ||
+          any isImpureExpr args
+      isDirtyImpureAct (ATaskAction aid fn isC _ args _ _ _) =
+          isC ||
+          (not (isSafeDirtyTask fn) && not (isSafeDirtyTask (getIdBaseString aid))) ||
+          any isImpureExpr args
+      isDirtyImpureAct (ACall _ _ args) = any isImpureExpr args
+      ifaceHasImpure actChk m =
+          any (any actChk . arule_actions) (aIfaceRules m) ||
+          case m of
+            AIDef { aif_value = d }         -> isImpureExpr (adef_expr d)
+            AIActionValue { aif_value = d } -> isImpureExpr (adef_expr d)
+            _                               -> False
+      pkgHasImpure actChk p =
+          any (isImpureExpr . adef_expr) (M.elems (sp_local_defs p)) ||
+          any (any actChk . arule_actions) (sp_rules p) ||
+          any (ifaceHasImpure actChk) (sp_interface p)
+      pureStatefulPrims = S.fromList
+          [ "RegN", "RegA", "RegUN", "RegAligned"
+          , "RegTwoN", "RegTwoUN", "RegTwoA"
+          , "ConfigRegN", "ConfigRegA", "ConfigRegUN"
+          , "RevertReg"
+          , "CRegN5", "CRegA5", "CRegUN5", "CRegN", "CRegA", "CRegUN"
+          , "FIFO1", "FIFO10", "FIFO2", "FIFO20"
+          , "SizedFIFO", "SizedFIFO0", "FIFOL1", "FIFOL10", "FIFOL2", "FIFOL20"
+          , "SizedFIFOL", "SizedFIFOL0"
+          , "BypassWire", "BypassWire0", "RWire", "RWire0", "PulseWire"
+          , "Probe", "ProbeWire"
+          , "RegFile", "RegFileLoad"
+          , "BRAM1", "BRAM2", "BRAM1Load", "BRAM2Load"
+          , "BRAM1BE", "BRAM1BELoad", "BRAM2BE", "BRAM2BELoad"
+          , "Counter"
+          ]
+      par_safe_map = M.fromList
+          [ (m_name, isParSafe p)
+          | p <- pkgs
+          , let m_name = getModuleName p
+          ]
+        where
+          isParSafe p =
+              null (sp_noinline_instances p) &&
+              not (pkgHasImpure isImpureAct p) &&
+              all (\avi -> let cm = getVNameString (vName (avi_vmi avi))
+                           in isPrimitiveModule cm || M.findWithDefault False cm par_safe_map)
+                  (M.elems (sp_state_instances p))
+      par_safe_mods = M.keysSet (M.filter id par_safe_map)
+      dirty_eligible_map = M.fromList
+          [ (m_name, isDirtyElig m_name p)
+          | p <- pkgs
+          , let m_name = getModuleName p
+          ]
+        where
+          isDirtyElig m_name p =
+              let segs = M.findWithDefault [] m_name (ssys_mod_segments sim_system)
+                  seg_exec_ids = S.fromList
+                      [ rid
+                      | seg <- segs
+                      , Exec rid <- sms_nodes seg
+                      , null (getIdQualString rid)
+                      , not (isModSegId rid)
+                      ]
+                  childOk avi =
+                      let cm = getVNameString (vName (avi_vmi avi))
+                      in if isPrimitiveModule cm
+                         then S.member cm pureStatefulPrims
+                         else M.findWithDefault False cm dirty_eligible_map
+              in useDirtySkip &&
+                 m_name /= top_mod_name &&
+                 not (null segs) &&
+                 length (sp_clock_domains p) == 1 &&
+                 null (sp_gate_map p) &&
+                 not (any (\m -> isAlwaysEn (sp_pps p) (aif_name m)) (sp_interface p)) &&
+                 null (sp_noinline_instances p) &&
+                 not (pkgHasImpure isDirtyImpureAct p) &&
+                 all (\r -> aRuleName r `S.member` seg_exec_ids) (sp_rules p) &&
+                 all childOk (M.elems (sp_state_instances p))
+      dirty_eligible = M.keysSet (M.filter id dirty_eligible_map)
+
       -- ----------
       -- build blocks
 
@@ -228,7 +333,7 @@ simMakeCBlocks flags sim_system =
       pkgWeight p = M.size (sp_local_defs p) + length (sp_rules p) * 4
       sorted_pkgs = sortOn (negate . pkgWeight) pkgs
       all_blocks = parMapNF (onePackageToBlock flags name_map full_dmap full_mmap call_map
-                                               local_inst_maps mod_tick_edges sim_system) sorted_pkgs
+                                               local_inst_maps mod_tick_edges dirty_eligible sim_system) sorted_pkgs
       (top_blocks, other_blocks) = partition (\b -> sb_name b == top_mod_name) all_blocks
       top_block    = case top_blocks of
                        (b:_) -> b
@@ -243,7 +348,7 @@ simMakeCBlocks flags sim_system =
 
       -- get and combine stmt lists for each clock edge
       stmt_infos =
-        map (mkScheduleStmts flags (ssys_mod_segments sim_system) mod_tick_edges
+        map (mkScheduleStmts flags (ssys_mod_segments sim_system) mod_tick_edges par_safe_mods
                  top_methods top_vmeth_set top_ameth_set top_gates
                  inst_map full_dmap full_mmap call_map)
             scheds
@@ -301,9 +406,9 @@ getExprIds in_sched def_map known (_:es) = getExprIds in_sched def_map known es
 -- Create the SimCCBlock for a SimPackage
 onePackageToBlock :: Flags -> NameMap -> ModDefMap -> ModMethMap -> CallMap ->
                      M.Map String InstModMap -> M.Map (String, Int) (Bool, Bool) ->
-                     SimSystem -> SimPackage -> SimCCBlock
+                     S.Set String -> SimSystem -> SimPackage -> SimCCBlock
 onePackageToBlock flags name_map full_dmap full_meth_map call_map
-                  local_inst_maps mod_tick_edges ss pkg =
+                  local_inst_maps mod_tick_edges dirty_eligible ss pkg =
   let
       -- ----------
       -- package fields
@@ -342,7 +447,11 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                  , (isFire i)
                  ]
       pub_ids  = getExprIds True def_map S.empty cf_wf_ex
-      (pub_defs, pri_defs) = partition ((`S.member` pub_ids).snd) all_defs
+      is_dirty_eligible = S.member class_name dirty_eligible
+      (pub_defs0, pri_defs) = partition ((`S.member` pub_ids).snd) all_defs
+      pub_defs = if is_dirty_eligible
+                 then (dirtyFlagType, dirtyFlagId) : pub_defs0
+                 else pub_defs0
 
       task_defs  = [ aid | d@(ADef aid _ (ATaskValue {}) _) <- raw_defs ]
 
@@ -404,7 +513,7 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
       dms = [ M.singleton clk [(aid, fromJust m')]
             | m <- iface
             , let aid = aif_name m
-            , let m' = cvtIFace modId (sp_pps pkg)
+            , let m' = cvtIFace modId (sp_pps pkg) is_dirty_eligible
                            def_map meth_map method_order_map reset_list m
             , isJust m'
             , let clk = wpClockDomain (aif_props m)
@@ -455,7 +564,7 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
           [ (rst_id, areset_wire port, findRstMods port, findOutputRsts port)
                 | (rst_id, port) <- reset_list ]
 
-      reset_fns = map cvtReset reset_instances
+      reset_fns = map (cvtReset is_dirty_eligible) reset_instances
 
       -- map from reset wire to the source module and output reset Id
       reset_out_ports =
@@ -497,6 +606,17 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                     in case M.lookup q local_inst_map >>= \m -> M.lookup m call_map >>= M.lookup (unQualId r) of
                          Just cs -> filter (isNotPrimLocal q) cs
                          Nothing -> []
+                dirtyRef  = ASDef dirtyFlagType dirtyFlagId
+                dirtyVal0 = ASInt dummy_id dirtyFlagType (ilDec 0)
+                dirtyVal2 = ASInt dummy_id dirtyFlagType (ilDec 2)
+                dirtyBit0 = APrim dummy_id aTBool PrimExtract
+                              [dirtyRef, ASInt dummy_id (ATBit 32) (ilDec 0), ASInt dummy_id (ATBit 32) (ilDec 0)]
+                dirtyEq0  = APrim dummy_id aTBool PrimEQ [dirtyRef, dirtyVal0]
+                dirtyShift = SFSAssign False dirtyFlagId
+                               (APrim dummy_id dirtyFlagType PrimSRL
+                                  [dirtyRef, ASInt dummy_id (ATBit 32) (ilDec 1)])
+                dirtyMarkBit1 = SFSAssign False dirtyFlagId
+                                  (APrim dummy_id dirtyFlagType PrimOr [dirtyRef, dirtyVal2])
                 mkSegFn seg =
                     let fn_name = "step_seg_" ++ show (sms_seg_idx seg)
                         me_inh_map = sms_me_inhibits seg
@@ -505,11 +625,27 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                             case parseModSegId rid of
                               Just sub_k ->
                                 let sub_inst = getIdQualString rid
-                                in [SFSFunctionCall (setIdQualString emptyId sub_inst)
-                                                    ("step_seg_" ++ show sub_k) []]
+                                    call_stmt = SFSFunctionCall (setIdQualString emptyId sub_inst)
+                                                                ("step_seg_" ++ show sub_k) []
+                                    sub_dirty_elig =
+                                        is_dirty_eligible &&
+                                        case M.lookup sub_inst local_inst_map of
+                                          Just cm -> S.member cm dirty_eligible
+                                          Nothing -> False
+                                    prop_stmts =
+                                        if sub_dirty_elig
+                                        then let sub_flag = ASDef dirtyFlagType (dirtyFlagId `inlineIdFrom` sub_inst)
+                                                 sub_b1 = APrim dummy_id dirtyFlagType PrimAnd [sub_flag, dirtyVal2]
+                                             in [SFSAssign False dirtyFlagId
+                                                   (APrim dummy_id dirtyFlagType PrimOr [dirtyRef, sub_b1])]
+                                        else []
+                                in call_stmt : prop_stmts
                               Nothing ->
                                 let wf = mkIdWillFire rid
-                                in [SFSCond (ASDef (ATBit 1) wf) [SFSRuleExec rid] []]
+                                    exec_stmts = if is_dirty_eligible
+                                                 then [SFSRuleExec rid, dirtyMarkBit1]
+                                                 else [SFSRuleExec rid]
+                                in [SFSCond (ASDef (ATBit 1) wf) exec_stmts []]
                         emitNode (Sched qual_rid) =
                             let bit_type  = ATBit 1
                                 cf        = mkIdCanFire qual_rid
@@ -548,7 +684,10 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                                             , p `S.notMember` wf_rdy_set
                                             ]
                             in rdy_calls ++ qual_stmts2
-                        body = stableOrdNub (concatMap emitNode (sms_nodes seg))
+                        body0 = stableOrdNub (concatMap emitNode (sms_nodes seg))
+                        body = if is_dirty_eligible && not (null body0)
+                               then [SFSCond dirtyBit0 body0 []]
+                               else body0
                     in (mk_homeless_id fn_name, SimCCFn fn_name [] Nothing body)
 
                 -- Reset EN/WF flags for all Action/ActionValue methods of this module
@@ -565,8 +704,13 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                     , let m_name = getVNameString (vName (avi_vmi avi))
                     , M.member m_name (ssys_mod_segments ss)
                     ]
+                reset_en_body =
+                    let inner = own_en_wf_stmts ++ child_reset_stmts
+                    in if is_dirty_eligible
+                       then [SFSCond dirtyEq0 [] (dirtyShift : inner)]
+                       else inner
                 reset_en_fn = (mk_homeless_id "step_reset_en",
-                               SimCCFn "step_reset_en" [] Nothing (own_en_wf_stmts ++ child_reset_stmts))
+                               SimCCFn "step_reset_en" [] Nothing reset_en_body)
 
                 -- Modular per-domain tick functions: step_tick_pos_<d>(), step_tick_neg_<d>(), step_rst_tick_<d>()
                 mod_ticks = M.findWithDefault [] class_name (ssys_mod_ticks ss)
@@ -592,8 +736,14 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                       Nothing   -> SFSFunctionCall p_inst ("rst_tick_" ++ getIdBaseString p_clk) [aTrue]
                 mkTickFns mt =
                     let d = smt_dom_idx mt
-                        pos_stmts = concatMap (mkLocalTickCall True) (smt_prims mt)
-                        neg_stmts = concatMap (mkLocalTickCall False) (smt_prims mt)
+                        pos_stmts0 = concatMap (mkLocalTickCall True) (smt_prims mt)
+                        neg_stmts0 = concatMap (mkLocalTickCall False) (smt_prims mt)
+                        pos_stmts = if is_dirty_eligible && not (null pos_stmts0)
+                                    then [SFSCond dirtyBit0 pos_stmts0 []]
+                                    else pos_stmts0
+                        neg_stmts = if is_dirty_eligible && not (null neg_stmts0)
+                                    then [SFSCond dirtyBit0 neg_stmts0 []]
+                                    else neg_stmts0
                         rst_stmts = map mkLocalRstTickCall (smt_prim_resets mt)
                         pos_fn = if null pos_stmts then []
                                  else let fn = "step_tick_pos_" ++ show d
@@ -722,10 +872,10 @@ cvtARule modId def_map method_order_map reset_list
 -- The method ports are handled specially, since they exist
 -- in the ports sub-structure and may also appear as
 -- arguments to the method.
-cvtIFace :: Id -> [PProp] ->
+cvtIFace :: Id -> [PProp] -> Bool ->
             DefMap -> MethMap -> MethodOrderMap -> [(ResetId, AReset)] ->
             AIFace -> Maybe SimCCFn
-cvtIFace modId pps def_map meth_map method_order_map reset_list m =
+cvtIFace modId pps is_dirty_eligible def_map meth_map method_order_map reset_list m =
   do let name    = aif_name m
          inputs  = aIfaceArgs m
          args    = [ (t,i) | (i,t) <- inputs ]
@@ -796,14 +946,22 @@ cvtIFace modId pps def_map meth_map method_order_map reset_list m =
              Nothing -> check_rdy $
                         cvtActions modId name
                             def_map method_order_map S.empty body rst_ids
-         all_stmts  = concat [en_stmts, wf_stmts, in_stmts, body_stmts]
+         dirty_stmts =
+             if is_dirty_eligible && aIfaceHasAction m
+             then [SFSAssign False dirtyFlagId (ASInt dummy_id dirtyFlagType (ilDec 3))]
+             else []
+         all_stmts  = concat [en_stmts, wf_stmts, dirty_stmts, in_stmts, body_stmts]
      return $ SimCCFn (getIdBaseString name) args rt all_stmts
 
-cvtReset :: (ResetId, AExpr, [(AId,AId)], [AId]) -> SimCCFn
-cvtReset (rst_num, port, inst_ports, output_resets) =
+cvtReset :: Bool -> (ResetId, AExpr, [(AId,AId)], [AId]) -> SimCCFn
+cvtReset is_dirty_eligible (rst_num, port, inst_ports, output_resets) =
   let rstval_id  = mk_homeless_id "rst_in"
       rstval_ref = ASPort aTBool rstval_id
+      dirty_rst  = if is_dirty_eligible
+                   then [SFSAssign False dirtyFlagId (ASInt dummy_id dirtyFlagType (ilDec 3))]
+                   else []
       body    = [ SFSAssign True (ae_objid port) rstval_ref ] ++
+                dirty_rst ++
                 [ SFSFunctionCall inst (mkResetFnName rst) [rstval_ref]
                       | (inst, rst) <- inst_ports ] ++
                 [ SFSOutputReset outRstId rstval_ref
@@ -918,11 +1076,11 @@ combineStmtGroups (SchedFns a1 b1 c1) (SchedFns a2 b2 c2) =
 -- Convert a SimSchedule into a map from clock edges to pairs of
 -- schedule statements and tick statements.
 mkScheduleStmts :: Flags -> M.Map String [SimModSegment] ->
-                   M.Map (String, Int) (Bool, Bool) ->
+                   M.Map (String, Int) (Bool, Bool) -> S.Set String ->
                    [AIFace] -> S.Set AId -> S.Set AId -> [AId] ->
                    InstModMap -> ModDefMap -> ModMethMap -> CallMap ->
                    SimSchedule -> SchedStmtMap
-mkScheduleStmts flags mod_segs mod_tick_edges top_ifc top_vmeth_set top_ameth_set top_gates
+mkScheduleStmts flags mod_segs mod_tick_edges par_safe_mods top_ifc top_vmeth_set top_ameth_set top_gates
                 inst_map full_def_map full_meth_map call_map sim_sched =
   let sched_order = ss_sched_order sim_sched
       disjoint_map = ss_disjoint_rules_db sim_sched
@@ -977,10 +1135,169 @@ mkScheduleStmts flags mod_segs mod_tick_edges top_ifc top_vmeth_set top_ameth_se
                       splitChunks [] = []
                       splitChunks xs = let (h, t) = splitAt chunkSz xs in h : splitChunks t
                   in concat (parMapNF (concatMap mkStmt) (splitChunks ns))
+      -- Group contiguous runs of >= 8 independent modular segment calls into
+      -- SFSParBatch for opt-in multi-threaded simulation (BSC_SIM_THREADS > 1).
+      -- When BSC_SIM_THREADS is unset or <= 1, SFSParBatch runs sequentially with 0 threads.
+      parBatchMinSize = 8 :: Int
+      instPrefixes s = go "" s
+        where go acc rest =
+                case break (== '.') rest of
+                  (_, "")      -> []
+                  (w, _:rest') ->
+                    let p = if null acc then w else acc ++ "." ++ w
+                    in p : go p rest'
+      instConflicts inst_s insts prefs =
+          S.member inst_s insts || S.member inst_s prefs ||
+          any (`S.member` insts) (instPrefixes inst_s)
+      addInstPath inst_s (insts, prefs) =
+          (S.insert inst_s insts, foldl' (flip S.insert) prefs (instPrefixes inst_s))
+
+      hasModSegNodes = any (\n -> case n of Exec rid -> isModSegId rid; _ -> False) edge_sched_order
+      sched_adj =
+          if not hasModSegNodes
+          then M.empty
+          else foldl' (\m (u, vs) ->
+                         let s = S.fromList vs
+                             m1 = M.insertWith S.union u s m
+                         in foldl' (\acc v -> M.insertWith S.union v (S.singleton u) acc) m1 vs)
+                      M.empty
+                      (ss_sched_graph sim_sched)
+      parSegInst (Exec rid) | isModSegId rid =
+          let inst_s = getIdQualString rid
+          in case M.lookup inst_s inst_map of
+               Just m | S.member m par_safe_mods -> Just inst_s
+               _ -> Nothing
+      parSegInst _ = Nothing
+
+      -- Levelize par-eligible modular Exec nodes via strict O((V+E) log V) Kahn's BFS
+      -- while keeping all non-par nodes (Sched + non-modular Exec) in their exact original
+      -- order. Because edge_sched_order is already a valid topological order of
+      -- ss_sched_graph, adding the chain over non-par nodes preserves acyclicity and
+      -- 100% of dependencies.
+      levelizeEdgeOrder ns =
+          let edgeSet = S.fromList ns
+              idxMap  = M.fromList (zip ns [(0 :: Int)..])
+              idxOf n = M.findWithDefault 0 n idxMap
+              isPar n = isJust (parSegInst n)
+              nonPars = filter (not . isPar) ns
+              chainEdges = zip nonPars (drop 1 nonPars)
+              graphEdges = [ (u, v)
+                           | (v, us) <- ss_sched_graph sim_sched
+                           , S.member v edgeSet
+                           , u <- us
+                           , u /= v
+                           , S.member u edgeSet
+                           ]
+              allEdges = S.toList (S.fromList (graphEdges ++ chainEdges))
+              outMap = M.fromListWith (++) [ (u, [v]) | (u, v) <- allEdges ]
+              incDeg m (_, v) =
+                  let d = M.findWithDefault (0 :: Int) v m + 1
+                  in d `seq` M.insert v d m
+              inDeg0 = foldl' incDeg (M.fromList [ (n, 0 :: Int) | n <- ns ]) allEdges
+              initReady = [ (idxOf n, n) | n <- ns, M.findWithDefault 0 n inDeg0 == 0 ]
+              (rParList0, rSeqList0) = partition (isPar . snd) initReady
+              rPar0 = S.fromList rParList0
+              rSeq0 = S.fromList rSeqList0
+              release degs rP rS [] = (degs, rP, rS)
+              release degs rP rS (v:vs) =
+                  let d' = M.findWithDefault 1 v degs - 1
+                      degs' = d' `seq` M.insert v d' degs
+                  in if d' == 0
+                     then let entry = (idxOf v, v)
+                          in if isPar v
+                             then release degs' (S.insert entry rP) rS vs
+                             else release degs' rP (S.insert entry rS) vs
+                     else release degs' rP rS vs
+              -- Round-robin interleave a ready wave across distinct instances so that
+              -- when K instances each have M ready segments, we form M parallel batches
+              -- of size K rather than K*M sequential conflicts of size 1.
+              interleaveWave w =
+                  let instKey n = fromMaybe "" (parSegInst n)
+                      grouped = M.elems $ M.fromListWith (++)
+                                  [ (instKey n, [n]) | n <- reverse w ]
+                      rr [] = []
+                      rr gs = let heads = [ h | (h:_) <- gs ]
+                                  tails = [ t | (_:t) <- gs, not (null t) ]
+                              in heads ++ rr tails
+                  in rr grouped
+              go degs rPar rSeq acc
+                | not (S.null rPar) =
+                    let wave = interleaveWave (map snd (S.toAscList rPar))
+                        outs = concatMap (\n -> M.findWithDefault [] n outMap) wave
+                        (degs', rPar', rSeq') = release degs S.empty rSeq outs
+                    in go degs' rPar' rSeq' (reverse wave ++ acc)
+                | not (S.null rSeq) =
+                    let ((_, n0), rSeqRest) = S.deleteFindMin rSeq
+                        outs = M.findWithDefault [] n0 outMap
+                        (degs', rPar', rSeq') = release degs rPar rSeqRest outs
+                    in go degs' rPar' rSeq' (n0 : acc)
+                | otherwise = reverse acc
+          in go inDeg0 rPar0 rSeq0 []
+
+      emitEdgeNodes ns =
+          if not hasModSegNodes
+          then parConcatMkStmt ns
+          else concatMap emitGroup (groupParNodes (levelizeEdgeOrder ns))
+        where
+          emitGroup (Left seqNs)  = parConcatMkStmt seqNs
+          emitGroup (Right parNs) = [SFSParBatch (concatMap mkStmt parNs)]
+          flushPar parRev =
+              let parNs = reverse parRev
+              in if length parNs >= parBatchMinSize
+                 then [Right parNs]
+                 else if null parNs then [] else [Left parNs]
+          groupParNodes = goSeq []
+          goSeq seqRev [] = if null seqRev then [] else [Left (reverse seqRev)]
+          goSeq seqRev (n:rest) =
+              case parSegInst n of
+                Just inst_s ->
+                  let prefix = if null seqRev then [] else [Left (reverse seqRev)]
+                      (insts1, prefs1) = addInstPath inst_s (S.empty, S.empty)
+                  in prefix ++ goPar [n] (S.singleton n) insts1 prefs1 rest
+                Nothing -> goSeq (n:seqRev) rest
+          goPar parRev nodeSet insts prefs [] = flushPar parRev
+          goPar parRev nodeSet insts prefs (n:rest) =
+              case parSegInst n of
+                Just inst_s
+                  | not (instConflicts inst_s insts prefs) &&
+                    S.disjoint (M.findWithDefault S.empty n sched_adj) nodeSet ->
+                      let (insts', prefs') = addInstPath inst_s (insts, prefs)
+                      in goPar (n:parRev) (S.insert n nodeSet) insts' prefs' rest
+                  | otherwise ->
+                      let (insts1, prefs1) = addInstPath inst_s (S.empty, S.empty)
+                      in flushPar parRev ++ goPar [n] (S.singleton n) insts1 prefs1 rest
+                Nothing ->
+                  flushPar parRev ++ goSeq [n] rest
+
+      -- Batch independent disjoint SFSFunctionCall statements (step_reset_en / step_tick_pos_*)
+      batchDisjointCalls extractInst stmts = goSeq [] stmts
+        where
+          flushPar parRev =
+              let ps = reverse parRev
+              in if length ps >= parBatchMinSize then [SFSParBatch ps] else ps
+          goSeq seqRev [] = reverse seqRev
+          goSeq seqRev (s:rest) =
+              case extractInst s of
+                Just inst_s ->
+                  let (insts1, prefs1) = addInstPath inst_s (S.empty, S.empty)
+                  in reverse seqRev ++ goPar [s] insts1 prefs1 rest
+                Nothing -> goSeq (s:seqRev) rest
+          goPar parRev _ _ [] = flushPar parRev
+          goPar parRev insts prefs (s:rest) =
+              case extractInst s of
+                Just inst_s
+                  | not (instConflicts inst_s insts prefs) ->
+                      let (insts', prefs') = addInstPath inst_s (insts, prefs)
+                      in goPar (s:parRev) insts' prefs' rest
+                  | otherwise ->
+                      let (insts1, prefs1) = addInstPath inst_s (S.empty, S.empty)
+                      in flushPar parRev ++ goPar [s] insts1 prefs1 rest
+                Nothing -> flushPar parRev ++ goSeq [s] rest
+
       (pos_rule_stmts, neg_rule_stmts) =
           if (ss_posedge sim_sched)
-          then (stableOrdNub (parConcatMkStmt edge_sched_order), [])
-          else ([], stableOrdNub (parConcatMkStmt edge_sched_order))
+          then (stableOrdNub (emitEdgeNodes edge_sched_order), [])
+          else ([], stableOrdNub (emitEdgeNodes edge_sched_order))
       (after_posedge_stmts, after_negedge_stmts) =
           if (ss_posedge sim_sched)
           then (stableOrdNub (parConcatMkStmt early_sched_order), [])
@@ -1023,11 +1340,23 @@ mkScheduleStmts flags mod_segs mod_tick_edges top_ifc top_vmeth_set top_ameth_se
                            Just m  -> M.member m mod_segs
                            Nothing -> False
                        ]
-      mod_reset_en_stmts =
+      mod_reset_en_stmts_raw =
           [ addScope top_blk_name
               (SFSFunctionCall (setIdQualString emptyId inst_s) "step_reset_en" [])
           | inst_s <- seg_insts_this_edge
           ]
+      -- step_reset_en() and step_tick_pos/neg_*() only touch local EN/WF flags and
+      -- synchronous primitives (never foreign/display/task calls), so any pairwise-disjoint
+      -- modular instances are 100% safe to execute in parallel under BSC_SIM_THREADS > 1.
+      extractDisjointModCall pfx (SFSFunctionCall obj fn [])
+          | pfx `isPrefixOf` fn =
+              let q0 = getIdQualString obj
+                  q  = if "top." `isPrefixOf` q0 then drop 4 q0
+                       else if q0 == "top" then "" else q0
+              in if null q then Nothing else Just q
+      extractDisjointModCall _ _ = Nothing
+      mod_reset_en_stmts =
+          batchDisjointCalls (extractDisjointModCall "step_reset_en") mod_reset_en_stmts_raw
 
       (pos_enable_stmts, neg_enable_stmts) =
           if (ss_posedge sim_sched)
@@ -1036,8 +1365,12 @@ mkScheduleStmts flags mod_segs mod_tick_edges top_ifc top_vmeth_set top_ameth_se
 
       -- build the tick statements
       prims = concatMap (di_prims . snd) domain_infos
-      pos_tick_stmts = buildTickStmts mod_tick_edges True inst_map prims
-      neg_tick_stmts = buildTickStmts mod_tick_edges False inst_map prims
+      pos_tick_stmts =
+          batchDisjointCalls (extractDisjointModCall "step_tick_pos_")
+            (buildTickStmts mod_tick_edges True inst_map prims)
+      neg_tick_stmts =
+          batchDisjointCalls (extractDisjointModCall "step_tick_neg_")
+            (buildTickStmts mod_tick_edges False inst_map prims)
 
       -- build the conditional reset tick stmts
       top_gate_set = S.fromList top_gates
@@ -1244,6 +1577,8 @@ addScope scope (SFSOutputReset rstId val) =
   let rstId' = rstId `inlineIdFrom` scope
       val'   = val `inlineExprFrom` scope
   in  SFSOutputReset rstId' val'
+addScope scope (SFSParBatch stmts) =
+  SFSParBatch (map (addScope scope) stmts)
 
 
 -- Create the SimCCFnStmts that correspond to a schedule node
