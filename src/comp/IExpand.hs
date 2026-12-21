@@ -51,7 +51,7 @@ import IdPrint
 import IntLit
 import Undefined
 import FStringCompat
-import PreStrings(fsUnderscore)
+import PreStrings(fsUnderscore, fsPrelude)
 import PreIds
 import Flags
 import SymTab(SymTab)
@@ -3083,6 +3083,43 @@ mkApUH f es = do es' <- mapM evalArgUH es
 --
 evalApAccum :: String -> M.Map Id HExpr -> M.Map Id IType -> HExpr -> [Arg] -> G PExpr
 
+-- Zero-allocation bounded O(1) check whether variable `k` occurs free in `e`.
+-- Returns remaining fuel >= 0 if definitely NOT free; returns -1 if found or fuel exhausted.
+occursInExprFuel :: Int -> Id -> HExpr -> Bool
+occursInExprFuel fuel0 !k expr0 = go fuel0 expr0 < 0
+  where
+    go :: Int -> HExpr -> Int
+    go !fl _ | fl <= 0 = -1
+    go !fl (IVar i)
+      | i == k    = -1
+      | otherwise = fl - 1
+    go !fl (IAps f _ es) =
+      let !fl1 = go (fl - 1) f
+      in if fl1 < 0 then -1 else goList fl1 es
+    go !fl (ILam i _ body)
+      | i == k    = fl - 1
+      | otherwise = go (fl - 1) body
+    go !fl (ILAM _ _ body) = go (fl - 1) body
+    go !fl (ICon _ ii) =
+      case ii of
+        ICUndet { imVal = Just v }   -> go (fl - 1) v
+        ICClock { iClock = c }       -> go (fl - 1) (ic_wires c)
+        ICReset { iReset = r }       ->
+          let !fl1 = go (fl - 1) (ic_wires (ir_clock r))
+          in if fl1 < 0 then -1 else go fl1 (ir_wire r)
+        ICInout {}                   -> -1
+        ICLazyArray { uninit = Just (a, b) } ->
+          let !fl1 = go (fl - 1) a
+          in if fl1 < 0 then -1 else go fl1 b
+        _                            -> fl - 1
+    go !fl (IRefT {}) = fl - 1
+
+    goList :: Int -> [HExpr] -> Int
+    goList !fl [] = fl
+    goList !fl (x:xs) =
+      let !fl1 = go fl x
+      in if fl1 < 0 then -1 else goList fl1 xs
+
 -- Helper: true if expression is returned unchanged by toHeap (needs no type
 -- substitution or heap allocation).
 {-# INLINE isTrivialForHeap #-}
@@ -3094,7 +3131,10 @@ isTrivialForHeap (ICon _ _)              = True
 isTrivialForHeap _                       = False
 
 -- Continue accumulating for ILam with expression argument
-evalApAccum tag exprCtx typeCtx (ILam i t body) (E a : as) = do
+evalApAccum tag exprCtx typeCtx (ILam i t body) (E a : as)
+  | not (occursInExprFuel 64 i body) =
+      evalApAccum "ILam-unused" exprCtx typeCtx body as
+  | otherwise = do
   a' <- if isTrivialForHeap a
         then return a
         else do
@@ -3240,11 +3280,87 @@ evalAp str e es = do
       traceM ("evalAp exit  " ++ str' ++ " ]:\n"++ ppReadable (mkAp e es, r))
   return r
 
+idPreludeListLength, idPreludeIsRawUndefined, idPreludeAreStaticBits,
+  idListLength, idListHead, idListTail :: Id
+idPreludeListLength     = mkQId noPosition fsPrelude (mkFString "listLength")
+idPreludeIsRawUndefined = mkQId noPosition fsPrelude (mkFString "isRawUndefined")
+idPreludeAreStaticBits  = mkQId noPosition fsPrelude (mkFString "areStaticBits")
+idListLength            = mkQId noPosition (mkFString "List") (mkFString "length")
+idListHead              = mkQId noPosition (mkFString "List") (mkFString "head")
+idListTail              = mkQId noPosition (mkFString "List") (mkFString "tail")
+
+-- Native fast path for List length (Prelude.listLength / List.length).
+-- Returns Just (pred, len) on a concrete Nil/Cons spine, or Nothing to fall back
+-- to the standard ISyntax definition (preserving exact error messages on Undet/If).
+evalNativeListLength :: HPred -> Integer -> HExpr -> G (Maybe (HPred, Integer))
+evalNativeListLength !p !acc xs = do
+  (_, P px xs') <- evalUH xs
+  let !p' = pConj p px
+  case xs' of
+    IAps (ICon ci _) _ [a]
+      | ci == idPrimChr -> return (Just (p', acc))
+      | ci == idCons noPosition -> do
+          (_, P pa a') <- evalUH a
+          case a' of
+            IAps (ICon _ (ICTuple {})) _ [_, tl] ->
+              evalNativeListLength (pConj p' pa) (acc + 1) tl
+            _ -> return Nothing
+    _ -> return Nothing
+
 {-# INLINE evalDef #-}
 evalDef :: Id -> IType -> HExpr -> [Arg] -> G PExpr
 evalDef i t e as = do
   -- recurse into evaluating e
   step i
+  -- Native fast paths for ultra-hot pure Prelude/List combinators (100% identical
+  -- semantics, zero intermediate ISyntax beta-reductions or heap allocations).
+  case as of
+    (T _ : T _ : T _ : E _dict : E x : rest)
+      | i == idForceIsModuleAt noPosition ->
+        evalAp "native-forceIsModule" x rest
+    (T _ : E x : rest)
+      | i == idPreludeIsRawUndefined -> do
+        (P p x') <- eval1 x
+        let bitVal = case x' of
+                       ICon _ (ICUndet {}) -> iTrue
+                       _                   -> iFalse
+        addPredG p $ evalAp "native-isRawUndefined" icPrimChr [T (ITNum 1), T itBool, E bitVal]
+          >>= \(P p2 r) -> if null rest then return (P p2 r) else addPredG p2 $ evalAp "native-isRawUndefined-ap" r rest
+      | i == idPreludeAreStaticBits -> do
+        (_, P _ x') <- evalUH x
+        let bitVal = case x' of
+                       ICon _ (ICInt {}) -> iTrue
+                       _                 -> iFalse
+        evalAp "native-areStaticBits" icPrimChr (T (ITNum 1) : T itBool : E bitVal : rest)
+      | i == idPreludeListLength || i == idListLength -> do
+        mlen <- evalNativeListLength pTrue 0 x
+        case mlen of
+          Just (p, n) -> addPredG p $ evalAp "native-listLength" (iMkLit itInteger n) rest
+          Nothing     -> evalDefStd i t e as
+      | i == idListHead -> do
+        (_, P p xs') <- evalUH x
+        case xs' of
+          IAps (ICon ci _) _ [a] | ci == idCons noPosition -> do
+            (_, P pa a') <- evalUH a
+            case a' of
+              IAps (ICon _ (ICTuple {})) _ [hd, _] ->
+                addPredG (pConj p pa) $ evalAp "native-listHead" hd rest
+              _ -> evalDefStd i t e as
+          _ -> evalDefStd i t e as
+      | i == idListTail -> do
+        (_, P p xs') <- evalUH x
+        case xs' of
+          IAps (ICon ci _) _ [a] | ci == idCons noPosition -> do
+            (_, P pa a') <- evalUH a
+            case a' of
+              IAps (ICon _ (ICTuple {})) _ [_, tl] ->
+                addPredG (pConj p pa) $ evalAp "native-listTail" tl rest
+              _ -> evalDefStd i t e as
+          _ -> evalDefStd i t e as
+    _ -> evalDefStd i t e as
+
+evalDefStd :: Id -> IType -> HExpr -> [Arg] -> G PExpr
+evalDefStd i t e as =
   case (e, as) of
     (ILAM {}, T _ : _) -> do
       let peel accVars accTys (ILAM tv _ body) (T ty : rest) =
@@ -3295,7 +3411,10 @@ evalAp' e@(ICon i ic)          as = conAp i ic e as
 -- it's WHNF
 evalAp' e@(ILam _ _ _)         [] = return (pExpr e)
 -- place arg onto heap, substitute arg with heap reference in function body
-evalAp'   (ILam i t e)   (E a:as) = do
+evalAp'   (ILam i t e)   (E a:as)
+  | not (occursInExprFuel 64 i e) =
+        evalAp "ILam-unused" e as
+  | otherwise = do
         a' <- toHeap "apply" t a (Just i)
         -- position information is clobbered by this point
         when doDebug $ traceM ("apply arg=" ++ ppReadable (a', a))
