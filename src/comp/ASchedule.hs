@@ -82,6 +82,7 @@ import AScheduleInfo
 import RSchedule(rSchedule, RAT)
 import DisjointTest(DisjointTestState, initDisjointTestState,
                     checkDisjointExprWithCtx,
+                    checkDisjointExprWithCtxInfo,
                     RuleDisjointTest, genDisjointSet)
 import DOT
 import PreIds(idErrorTask)
@@ -721,10 +722,13 @@ aSchedule_step1 errh flags prefix pps amod = do
   --    those pairs (or single methods) which are not parallel composable
   let (ruleMethodUseMap, rulePCConflictUseMap) =
           makeRuleMethodUseMaps ncSetPC ruleUseMap
+  when schedTimingEnabled $ seq (M.size rulePCConflictUseMap) $
+      schedMark "makeRuleMethodUseMaps"
 
   -- Check that the actions in a rule are parallel composable.
   -- This may throw an error
   disjointState1 <- verifySafeRuleActions flags userDefs rulePCConflictUseMap disjointState0
+  schedMark "verifySafeRuleActions"
 
   -- make a rule-between-methods map for verifying static schedules
   let ruleBetweenMap = makeRuleBetweenMap state
@@ -733,7 +737,7 @@ aSchedule_step1 errh flags prefix pps amod = do
   -- to produce a static rule order (if not, taint the .ba file)
   gen_backend1 <- verifyStaticScheduleOneRule errh flags gen_backend0
                       ruleBetweenMap rulePCConflictUseMap
-  schedMark "verifySafeRuleActions+1Rule"
+  schedMark "verifyStaticScheduleOneRule"
 
   when trace_sched_steps $ traceM "verifySafeRuleActions"
 
@@ -4486,18 +4490,28 @@ verifySafeRuleActions flags userDefs rulePCConflictUseMap dtstate = do
 verifyDisjointActions :: DisjointTestState -> [(UniqueUse,UniqueUse,a,AExpr)] ->
                          IO ([(UniqueUse,UniqueUse,a,AExpr,Bool)], DisjointTestState)
 verifyDisjointActions dtstate0 uses = do
-    let checkOne (ress,dts) (u1,u2,r,rp) = do
-          let (c1, c2) = (extractCondition u1, extractCondition u2)
-          (res, dts') <- checkDisjointExprWithCtx dts rp rp c1 c2
-          case res of
-            -- if we're not sure, we assume that the
-            -- uses overlap.
-            Nothing -> return ((u1,u2,r,rp,True):ress, dts')
-            -- if the actions are disjoint, then
-            -- they cannot conflict
-            Just b -> return ((u1,u2,r,rp,not b):ress, dts')
+    -- Two-level canonical memoization:
+    -- 1) exprDisjointSet: context-free disjoint (min c1 c2, max c1 c2) reused across ALL rules
+    -- 2) ctxCache: per-rule (rp, min c1 c2, max c1 c2) reused across multiple conflicting calls in one rule
+    let checkOne (ress, dts, exprDisj, ctxCache) (u1,u2,r,rp) = do
+          let c1 = extractCondition u1
+              c2 = extractCondition u2
+              pairKey = if c1 <= c2 then (c1, c2) else (c2, c1)
+          if S.member pairKey exprDisj
+            then return ((u1,u2,r,rp,False):ress, dts, exprDisj, ctxCache)
+            else let ctxKey = (rp, pairKey)
+                 in case M.lookup ctxKey ctxCache of
+                      Just ov -> return ((u1,u2,r,rp,ov):ress, dts, exprDisj, ctxCache)
+                      Nothing -> do
+                        (res, ctxFreeDisj, dts') <- checkDisjointExprWithCtxInfo dts rp rp c1 c2
+                        let ov = case res of
+                                   Nothing -> True
+                                   Just b  -> not b
+                            exprDisj' = if ctxFreeDisj then S.insert pairKey exprDisj else exprDisj
+                            ctxCache' = M.insert ctxKey ov ctxCache
+                        return ((u1,u2,r,rp,ov):ress, dts', exprDisj', ctxCache')
     --
-    (results', dtstate1) <- foldM  checkOne ([], dtstate0) uses
+    (results', dtstate1, _, _) <- foldM checkOne ([], dtstate0, S.empty, M.empty) uses
     let results = reverse results'
 
     when (trace_disjoint_tests)
@@ -4566,28 +4580,32 @@ verifyStaticScheduleOneRule ::
     RuleBetweenMap -> RulePCConflictUseMap ->
     SM (Maybe Backend)
 verifyStaticScheduleOneRule errh flags gen_backend
-                            ruleBetweenMap rulePCConflictUseMap =
+                            ruleBetweenMap rulePCConflictUseMap
+  | M.null ruleBetweenMap = return gen_backend
+  | otherwise =
     let
-        -- for one-rule checking, a rule between the method in either order
-        -- is an error, so look up both directions
-        findBetween m1 m2 =
-            case (M.lookup (m1,m2) ruleBetweenMap) of
-                Nothing  -> M.lookup (m2,m1) ruleBetweenMap
-                Just res -> Just res
+        -- Index ruleBetweenMap by instance Id (symmetric) so instances with no
+        -- rules-between-methods are skipped in O(1).
+        betweenByInst :: M.Map AId (M.Map (AId, AId) [ARuleId])
+        betweenByInst =
+            M.foldlWithKey'
+              (\acc (MethodId i1 m1, MethodId _ m2) rs ->
+                 M.insertWith M.union i1
+                   (M.fromList [((m1, m2), rs), ((m2, m1), rs)])
+                   acc)
+              M.empty
+              ruleBetweenMap
 
         checkOneRule ::
             (ARuleId, (AExpr, MethodUsesList, PCConflictPairsMap))
             -> Maybe (ARuleId, [(MethodId, MethodId, [ARuleId])])
         checkOneRule (rule, (_, _, usePairsMap)) =
            let
-               badPairs = [ (m1,m2,rs)
+               badPairs = [ (MethodId inst methId1, MethodId inst methId2, rs)
                               | (inst, usePairs) <- M.toList usePairsMap,
+                                Just instMap <- [M.lookup inst betweenByInst],
                                 ((methId1,_), (methId2,_)) <- usePairs,
-                                let m1 = MethodId inst methId1,
-                                let m2 = MethodId inst methId2,
-                                -- either direction is an error
-                                let m_rs = findBetween m1 m2,
-                                (Just rs) <- [m_rs] ]
+                                Just rs <- [M.lookup (methId1, methId2) instMap] ]
            in  if (null badPairs)
                then Nothing
                else Just (rule, badPairs)
