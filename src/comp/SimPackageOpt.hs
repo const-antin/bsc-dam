@@ -13,6 +13,7 @@ import ParUtil(parMapIONF)
 import Error(internalError, ErrMsg(..), ErrorHandle, bsError)
 import Id(isFromRHSId, dummy_id, mkIdCanFire, mkIdWillFire)
 import Position(noPosition)
+import Data.List(sortOn)
 import Data.Maybe
 import PPrint
 
@@ -26,7 +27,8 @@ import Util(map_insertManyWith)
 
 simPackageOpt :: ErrorHandle -> Flags -> SimSystem -> IO SimSystem
 simPackageOpt errh flags ss = do
-  let pkgs0 = M.toList (ssys_packages ss)
+  let pkgWeight (_, p) = M.size (sp_local_defs p) + length (sp_rules p) * 4
+      pkgs0 = sortOn (negate . pkgWeight) (M.toList (ssys_packages ss))
   pkgs1 <- parMapIONF (\(k, p) -> do p' <- pkgOpt errh flags p; return (k, p')) pkgs0
   return $ ss { ssys_packages = M.fromList pkgs1 }
 

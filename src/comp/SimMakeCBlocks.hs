@@ -25,6 +25,9 @@ import ParUtil(parMapNF)
 
 import Data.Maybe(mapMaybe, isJust, fromJust, fromMaybe, maybeToList)
 import Data.List(partition, nub, union, find, sortBy, sortOn, isPrefixOf, foldl')
+import qualified Data.Array as A
+import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import qualified Data.Map as M
 import qualified Data.Set as S
 
@@ -1152,16 +1155,6 @@ mkScheduleStmts flags mod_segs mod_tick_edges par_safe_mods top_ifc top_vmeth_se
       addInstPath inst_s (insts, prefs) =
           (S.insert inst_s insts, foldl' (flip S.insert) prefs (instPrefixes inst_s))
 
-      hasModSegNodes = any (\n -> case n of Exec rid -> isModSegId rid; _ -> False) edge_sched_order
-      sched_adj =
-          if not hasModSegNodes
-          then M.empty
-          else foldl' (\m (u, vs) ->
-                         let s = S.fromList vs
-                             m1 = M.insertWith S.union u s m
-                         in foldl' (\acc v -> M.insertWith S.union v (S.singleton u) acc) m1 vs)
-                      M.empty
-                      (ss_sched_graph sim_sched)
       parSegInst (Exec rid) | isModSegId rid =
           let inst_s = getIdQualString rid
           in case M.lookup inst_s inst_map of
@@ -1169,105 +1162,115 @@ mkScheduleStmts flags mod_segs mod_tick_edges par_safe_mods top_ifc top_vmeth_se
                _ -> Nothing
       parSegInst _ = Nothing
 
-      -- Levelize par-eligible modular Exec nodes via strict O((V+E) log V) Kahn's BFS
+      -- Count par-eligible modular Exec nodes; if fewer than parBatchMinSize exist,
+      -- no SFSParBatch can be formed from edge_sched_order, so skip levelization entirely.
+      parNodeCount = length [ () | n <- edge_sched_order, isJust (parSegInst n) ]
+
+      -- Levelize par-eligible modular Exec nodes via dense-Int O((V+E) log V) Kahn's BFS
       -- while keeping all non-par nodes (Sched + non-modular Exec) in their exact original
-      -- order. Because edge_sched_order is already a valid topological order of
-      -- ss_sched_graph, adding the chain over non-par nodes preserves acyclicity and
-      -- 100% of dependencies.
-      levelizeEdgeOrder ns =
-          let edgeSet = S.fromList ns
+      -- order. Each ready wave from rPar is guaranteed to be an antichain (zero edges
+      -- between any two nodes in the wave), so batching within a wave only needs to check
+      -- disjoint instance paths (no sched_adj map needed!).
+      levelizeAndGroup ns =
+          let nCount = length ns
+              nodeArr = A.listArray (0, nCount - 1) ns
               idxMap  = M.fromList (zip ns [(0 :: Int)..])
-              idxOf n = M.findWithDefault 0 n idxMap
-              isPar n = isJust (parSegInst n)
-              nonPars = filter (not . isPar) ns
-              chainEdges = zip nonPars (drop 1 nonPars)
-              graphEdges = [ (u, v)
-                           | (v, us) <- ss_sched_graph sim_sched
-                           , S.member v edgeSet
-                           , u <- us
-                           , u /= v
-                           , S.member u edgeSet
-                           ]
-              allEdges = S.toList (S.fromList (graphEdges ++ chainEdges))
-              outMap = M.fromListWith (++) [ (u, [v]) | (u, v) <- allEdges ]
-              incDeg m (_, v) =
-                  let d = M.findWithDefault (0 :: Int) v m + 1
-                  in d `seq` M.insert v d m
-              inDeg0 = foldl' incDeg (M.fromList [ (n, 0 :: Int) | n <- ns ]) allEdges
-              initReady = [ (idxOf n, n) | n <- ns, M.findWithDefault 0 n inDeg0 == 0 ]
-              (rParList0, rSeqList0) = partition (isPar . snd) initReady
-              rPar0 = S.fromList rParList0
-              rSeq0 = S.fromList rSeqList0
-              release degs rP rS [] = (degs, rP, rS)
-              release degs rP rS (v:vs) =
-                  let d' = M.findWithDefault 1 v degs - 1
-                      degs' = d' `seq` M.insert v d' degs
-                  in if d' == 0
-                     then let entry = (idxOf v, v)
-                          in if isPar v
-                             then release degs' (S.insert entry rP) rS vs
-                             else release degs' rP (S.insert entry rS) vs
-                     else release degs' rP rS vs
-              -- Round-robin interleave a ready wave across distinct instances so that
-              -- when K instances each have M ready segments, we form M parallel batches
-              -- of size K rather than K*M sequential conflicts of size 1.
-              interleaveWave w =
-                  let instKey n = fromMaybe "" (parSegInst n)
-                      grouped = M.elems $ M.fromListWith (++)
-                                  [ (instKey n, [n]) | n <- reverse w ]
+              parInstArr = A.listArray (0, nCount - 1) (map parSegInst ns)
+              isParIdx i = isJust (parInstArr A.! i)
+              nonParIdxs = [ i | i <- [0 .. nCount - 1], not (isParIdx i) ]
+              addEdge m u v = IM.insertWith IS.union u (IS.singleton v) m
+              outMap0 = foldl' (\m (u, v) -> addEdge m u v) IM.empty
+                               (zip nonParIdxs (drop 1 nonParIdxs))
+              outMap = foldl' (\m (vNode, us) ->
+                                 case M.lookup vNode idxMap of
+                                   Nothing -> m
+                                   Just vi ->
+                                     foldl' (\acc uNode ->
+                                               case M.lookup uNode idxMap of
+                                                 Just ui | ui /= vi -> addEdge acc ui vi
+                                                 _ -> acc)
+                                            m us)
+                              outMap0
+                              (ss_sched_graph sim_sched)
+              incDeg m v =
+                  let d = IM.findWithDefault (0 :: Int) v m + 1
+                  in d `seq` IM.insert v d m
+              inDeg0 = IM.foldl' (\acc vs -> IS.foldl' incDeg acc vs)
+                                 (IM.fromDistinctAscList [ (i, 0 :: Int) | i <- [0 .. nCount - 1] ])
+                                 outMap
+              initReady = [ i | i <- [0 .. nCount - 1], IM.findWithDefault 0 i inDeg0 == 0 ]
+              (rParList0, rSeqList0) = partition isParIdx initReady
+              rPar0 = IS.fromDistinctAscList rParList0
+              rSeq0 = IS.fromDistinctAscList rSeqList0
+              release degs rP rS vs =
+                  IS.foldl' (\(dMap, pSet, sSet) v ->
+                               let d' = IM.findWithDefault 1 v dMap - 1
+                                   dMap' = d' `seq` IM.insert v d' dMap
+                               in if d' == 0
+                                  then if isParIdx v
+                                       then (dMap', IS.insert v pSet, sSet)
+                                       else (dMap', pSet, IS.insert v sSet)
+                                  else (dMap', pSet, sSet))
+                            (degs, rP, rS) vs
+              -- Round-robin interleave a ready wave across distinct instances, then split
+              -- into maximal pairwise-disjoint instance batches (each wave is an antichain).
+              batchWave waveIdxs =
+                  let grouped = M.elems $ M.fromListWith (++)
+                                  [ (fromMaybe "" (parInstArr A.! i), [i]) | i <- reverse waveIdxs ]
                       rr [] = []
                       rr gs = let heads = [ h | (h:_) <- gs ]
                                   tails = [ t | (_:t) <- gs, not (null t) ]
                               in heads ++ rr tails
-                  in rr grouped
-              go degs rPar rSeq acc
-                | not (S.null rPar) =
-                    let wave = interleaveWave (map snd (S.toAscList rPar))
-                        outs = concatMap (\n -> M.findWithDefault [] n outMap) wave
-                        (degs', rPar', rSeq') = release degs S.empty rSeq outs
-                    in go degs' rPar' rSeq' (reverse wave ++ acc)
-                | not (S.null rSeq) =
-                    let ((_, n0), rSeqRest) = S.deleteFindMin rSeq
-                        outs = M.findWithDefault [] n0 outMap
-                        (degs', rPar', rSeq') = release degs rPar rSeqRest outs
-                    in go degs' rPar' rSeq' (n0 : acc)
-                | otherwise = reverse acc
-          in go inDeg0 rPar0 rSeq0 []
+                      ordered = rr grouped
+                      flushBatch bRev =
+                          let bs = map (nodeArr A.!) (reverse bRev)
+                          in if length bs >= parBatchMinSize
+                             then [Right bs]
+                             else if null bs then [] else [Left bs]
+                      goBatch bRev _ _ [] = flushBatch bRev
+                      goBatch bRev insts prefs (i:rest) =
+                          let inst_s = fromMaybe "" (parInstArr A.! i)
+                          in if not (instConflicts inst_s insts prefs)
+                             then let (insts', prefs') = addInstPath inst_s (insts, prefs)
+                                  in goBatch (i:bRev) insts' prefs' rest
+                             else let (insts1, prefs1) = addInstPath inst_s (S.empty, S.empty)
+                                  in flushBatch bRev ++ goBatch [i] insts1 prefs1 rest
+                  in goBatch [] S.empty S.empty ordered
+              -- Merge adjacent Left groups so parConcatMkStmt processes long sequential runs together
+              mergeLefts [] = []
+              mergeLefts (Left xs : Left ys : rest) = mergeLefts (Left (xs ++ ys) : rest)
+              mergeLefts (g : rest) = g : mergeLefts rest
+              go degs rPar rSeq seqRev acc
+                | not (IS.null rPar) =
+                    let acc0 = if null seqRev then acc else Left (reverse seqRev) : acc
+                        wave = IS.toAscList rPar
+                        (degs', rPar', rSeq') =
+                          foldl' (\(dM, pS, sS) i ->
+                                    case IM.lookup i outMap of
+                                      Nothing -> (dM, pS, sS)
+                                      Just vs -> release dM pS sS vs)
+                                 (degs, IS.empty, rSeq) wave
+                        groups = batchWave wave
+                    in go degs' rPar' rSeq' [] (reverse groups ++ acc0)
+                | not (IS.null rSeq) =
+                    let (i0, rSeqRest) = IS.deleteFindMin rSeq
+                        (degs', rPar', rSeq') =
+                          case IM.lookup i0 outMap of
+                            Nothing -> (degs, rPar, rSeqRest)
+                            Just vs -> release degs rPar rSeqRest vs
+                    in go degs' rPar' rSeq' (nodeArr A.! i0 : seqRev) acc
+                | otherwise =
+                    let accFinal = if null seqRev then acc else Left (reverse seqRev) : acc
+                    in mergeLefts (reverse accFinal)
+          in go inDeg0 rPar0 rSeq0 [] []
 
       emitEdgeNodes ns =
-          if not hasModSegNodes
+          if parNodeCount < parBatchMinSize
           then parConcatMkStmt ns
-          else concatMap emitGroup (groupParNodes (levelizeEdgeOrder ns))
+          else concatMap emitGroup (levelizeAndGroup ns)
         where
           emitGroup (Left seqNs)  = parConcatMkStmt seqNs
           emitGroup (Right parNs) = [SFSParBatch (concatMap mkStmt parNs)]
-          flushPar parRev =
-              let parNs = reverse parRev
-              in if length parNs >= parBatchMinSize
-                 then [Right parNs]
-                 else if null parNs then [] else [Left parNs]
-          groupParNodes = goSeq []
-          goSeq seqRev [] = if null seqRev then [] else [Left (reverse seqRev)]
-          goSeq seqRev (n:rest) =
-              case parSegInst n of
-                Just inst_s ->
-                  let prefix = if null seqRev then [] else [Left (reverse seqRev)]
-                      (insts1, prefs1) = addInstPath inst_s (S.empty, S.empty)
-                  in prefix ++ goPar [n] (S.singleton n) insts1 prefs1 rest
-                Nothing -> goSeq (n:seqRev) rest
-          goPar parRev nodeSet insts prefs [] = flushPar parRev
-          goPar parRev nodeSet insts prefs (n:rest) =
-              case parSegInst n of
-                Just inst_s
-                  | not (instConflicts inst_s insts prefs) &&
-                    S.disjoint (M.findWithDefault S.empty n sched_adj) nodeSet ->
-                      let (insts', prefs') = addInstPath inst_s (insts, prefs)
-                      in goPar (n:parRev) (S.insert n nodeSet) insts' prefs' rest
-                  | otherwise ->
-                      let (insts1, prefs1) = addInstPath inst_s (S.empty, S.empty)
-                      in flushPar parRev ++ goPar [n] (S.singleton n) insts1 prefs1 rest
-                Nothing ->
-                  flushPar parRev ++ goSeq [n] rest
 
       -- Batch independent disjoint SFSFunctionCall statements (step_reset_en / step_tick_pos_*)
       batchDisjointCalls extractInst stmts = goSeq [] stmts
