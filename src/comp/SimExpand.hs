@@ -3,6 +3,8 @@ module SimExpand ( simExpand, simExpandSched, simCheckPackage ) where
 
 import Data.Maybe (isNothing, isJust, catMaybes, mapMaybe, maybeToList)
 import Data.List (partition, nub, sort, sortBy, delete, foldl')
+import Data.Ord (Down(..))
+import qualified Data.Array as A
 import Control.Monad (when, guard, msum, foldM {-, mapM_ -})
 import Control.Monad.Except (runExceptT)
 import Control.Exception (evaluate)
@@ -19,14 +21,14 @@ import Error (internalError, EMsg, ErrMsg(..), ErrorHandle, bsError,
 import Position (noPosition, getPosition)
 import PPrint
 import Flags
-import FStringCompat(mkFString)
+import FStringCompat(FString, mkFString)
 import Backend
 
-import PreStrings (sSigned, sUnsigned)
+import PreStrings (sSigned, sUnsigned, fsEmpty)
 import PreIds (idDefaultClock, idDefaultReset)
 import Id (mkId,
            setSignedId, getIdString, unQualId, isRdyId,
-           getIdBaseString, getIdQualString, setIdQualString, emptyId,
+           getIdBaseString, getIdQual, setIdQual, getIdQualString, setIdQualString, emptyId,
            mkIdTempReturn)
 import VModInfo
 import Wires(WireProps(..), ClockDomain)
@@ -112,7 +114,14 @@ simExpand errh flags topname fabis = do
             _ <- evaluate (M.size (sp_local_defs p) + M.size (sp_method_order_map p) +
                            M.size (sp_state_instances p) + length (sp_gate_map p))
             return p
-    simpkgs <- parMapIO expandStrict (map snd modinfos_used_by_name)
+        -- LPT largest-first scheduling eliminates tail stragglers across cores
+        modWeight (mi, _) =
+            let apkg = abmi_apkg mi
+            in  length (apkg_local_defs apkg) + length (apkg_rules apkg) * 4
+        sorted_modinfos =
+            sortBy (\a b -> compare (Down (modWeight a)) (Down (modWeight b)))
+                   (map snd modinfos_used_by_name)
+    simpkgs <- parMapIO expandStrict sorted_modinfos
     let pkg_map = M.fromList (map (\p -> (sp_name p,p)) simpkgs)
     t1 <- getCurrentTime
     when useModularDebug $
@@ -414,19 +423,17 @@ flattenCombSchedGraph csi =
 
       sched_graph = M.toList sched_map
 
-      -- Sort the SchedNodes initially so we respect the stable ordering
-      -- from the Ord instance, but still have fast comparisons for tsort.
-      sorted_nodes = sort $ M.keys sched_map
+      -- M.keys sched_map is already in ascending Ord SchedNode order
+      sorted_nodes = M.keys sched_map
+      num_nodes = length sorted_nodes
       nodesToInt :: M.Map FastSchedNode Int
       nodesToInt = M.fromList $ zip (map FSN sorted_nodes) [0..]
       getInt n = M.findWithDefault (internalError "flattenCombSchedGraph.getInt")
                                    (FSN n)
                                    nodesToInt
-      intToNodes :: M.Map Int SchedNode
-      intToNodes = M.fromList $ zip [0..] sorted_nodes
-      getNode i  = M.findWithDefault (internalError "flattenCombSchedGraph.getNode")
-                                     i
-                                     intToNodes
+      intToNodes :: A.Array Int SchedNode
+      intToNodes = A.listArray (0, num_nodes - 1) sorted_nodes
+      getNode i  = intToNodes A.! i
       sched_graph_int = [ (getInt k, map getInt vs) | (k, vs) <- sched_graph ]
 
       -- whether the ordering of two nodes is only because of
@@ -1888,9 +1895,11 @@ combineSchedDRDB inst parent_use_map child_cache parent_map child_map =
     let
         child_meth_set = csc_meth_set child_cache
         isMethId i = i `S.member` child_meth_set
+        !instFS = mkFString inst
+        qualId = qualifyChildIdFS instFS inst
         -- qualify the cached non-method edges
         qual_child_edges = mapSnd S.fromList $
-                               qualifyChildDRDBGraph inst (csc_drdb_rule_edges child_cache)
+                               qualifyChildDRDBGraphFS instFS inst (csc_drdb_rule_edges child_cache)
         start_comb_map = (M.fromList qual_child_edges) `M.union` parent_map
 
         -- combine sched and exec nodes of parent rules and
@@ -1929,15 +1938,15 @@ combineSchedDRDB inst parent_use_map child_cache parent_map child_map =
         handleParentNode dmap0 (parentId, uses) =
             let handleUse :: DisjointRulesDB -> AId -> DisjointRulesDB
                 handleUse dmap useId =
-                    let child_disjoints = map (qualifyChildId inst)
-                                              (findDisjointChildRules useId)
+                    let child_disjoints = map qualId (findDisjointChildRules useId)
                         parent_disjoints = findDisjointParentRules useId
                         disjoints = child_disjoints ++ parent_disjoints
                     in if null disjoints
                        then dmap
-                       else let edges = (parentId, S.fromList disjoints) :
-                                        [(d, S.singleton parentId) | d <- disjoints]
-                            in  M.unionWith S.union (M.fromListWith S.union edges) dmap
+                       else let !dset = S.fromList disjoints
+                                !pSing = S.singleton parentId
+                                dmap1 = M.insertWith S.union parentId dset dmap
+                            in  foldl' (\m d -> M.insertWith S.union d pSing m) dmap1 disjoints
             in  S.foldl' handleUse dmap0 uses
     in
         if M.null flat_use_map
@@ -1995,8 +2004,10 @@ combineSchedConflicts :: String -> [(SchedNode,[SchedNode])] -> ChildSchedCache 
                          ConflictMap -> ConflictMap
 combineSchedConflicts inst parent_uses child_cache parent_cs =
     let
+        !instFS = mkFString inst
+        qualId = qualifyChildIdFS instFS inst
         -- qualify the cached non-method conflicts
-        qual_child_edges = qualifyChildConflictGraph inst (csc_conflict_rule_edges child_cache)
+        qual_child_edges = qualifyChildConflictGraphFS instFS inst (csc_conflict_rule_edges child_cache)
         -- add them to the parent
         start_comb_cs = M.union (M.fromList qual_child_edges) parent_cs
 
@@ -2018,9 +2029,8 @@ combineSchedConflicts inst parent_uses child_cache parent_cs =
                     let ins = findBlockees useId
                     in if null ins
                        then cmap'
-                       else let q_ins = map (qualifyChildId inst) ins
-                                edges = [(q_in, [parentId]) | q_in <- q_ins]
-                            in  M.unionWith (++) (M.fromListWith (++) edges) cmap'
+                       else foldl' (\m q_in -> M.insertWith (++) q_in [parentId] m)
+                                   cmap' (map qualId ins)
             in  foldl' handleUse cmap uses
     in
         foldl' handleParentNode start_comb_cs parent_uses
@@ -2030,10 +2040,12 @@ combineSchedMap :: String -> [(SchedNode,[SchedNode])] -> ChildSchedCache ->
                    SchedMap -> SchedMap -> SchedMap
 combineSchedMap inst parent_uses child_cache parent_smap child_smap =
     let
+        !instFS = mkFString inst
+        qualSN = qualifyChildSchedNodeFS instFS inst
         child_meth_set = csc_meth_set child_cache
         isMethSN sn = (getSchedNodeId sn) `S.member` child_meth_set
         -- qualify the cached non-method edges
-        qual_child_edges = qualifyChildSchedGraph inst (csc_sched_rule_edges child_cache)
+        qual_child_edges = qualifyChildSchedGraphFS instFS inst (csc_sched_rule_edges child_cache)
         start_comb_smap = M.union (M.fromList qual_child_edges) parent_smap
 
         rev_child_smap = csc_rev_sched_map child_cache
@@ -2056,14 +2068,15 @@ combineSchedMap inst parent_uses child_cache parent_smap child_smap =
                 handleUse :: SchedMap -> SchedNode -> SchedMap
                 handleUse sched_map' use_node =
                     let outs = findOutEdges use_node
-                        q_outs = map (qualifyChildSchedNode inst) outs
                         ins = findInEdges use_node
-                        q_ins = map (qualifyChildSchedNode inst) ins
-                        edges = (if null q_outs then [] else [(pnode, q_outs)]) ++
-                                [(q_in, [pnode]) | q_in <- q_ins]
-                    in if null edges
-                       then sched_map'
-                       else M.unionWith (++) (M.fromListWith (++) edges) sched_map'
+                        sched_map1 =
+                            if null outs
+                            then sched_map'
+                            else M.insertWith (++) pnode (map qualSN outs) sched_map'
+                    in  if null ins
+                        then sched_map1
+                        else foldl' (\m q_in -> M.insertWith (++) q_in [pnode] m)
+                                    sched_map1 (map qualSN ins)
             in  foldl' handleUse sched_map uses
     in
         foldl' handleParentNode start_comb_smap parent_uses
@@ -2140,33 +2153,38 @@ findRdyMeth rdy_map rdyId =
 -- XXX what happens if there's a dot in an escaped name? "\foo.bar"
 
 qualifyChildId :: String -> AId -> AId
-qualifyChildId inst i =
-    let q_str = getIdQualString i
-        q_str' = if (q_str == "")
-                 then inst
-                 else inst ++ "." ++ q_str
-    in  setIdQualString i q_str'
+qualifyChildId inst i = qualifyChildIdFS (mkFString inst) inst i
 
-
+qualifyChildIdFS :: FString -> String -> AId -> AId
+qualifyChildIdFS instFS inst i =
+    let q_fs = getIdQual i
+    in  if q_fs == fsEmpty
+        then setIdQual i instFS
+        else setIdQualString i (inst ++ "." ++ getIdQualString i)
+{-# INLINE qualifyChildIdFS #-}
 
 -- Functions to qualify Ids in CombSchedInfo data
 
-qualifyChildSchedNode :: String -> SchedNode -> SchedNode
-qualifyChildSchedNode inst (Sched i) = (Sched (qualifyChildId inst i))
-qualifyChildSchedNode inst (Exec i) = (Exec (qualifyChildId inst i))
+qualifyChildSchedNodeFS :: FString -> String -> SchedNode -> SchedNode
+qualifyChildSchedNodeFS instFS inst (Sched i) = Sched (qualifyChildIdFS instFS inst i)
+qualifyChildSchedNodeFS instFS inst (Exec i)  = Exec  (qualifyChildIdFS instFS inst i)
+{-# INLINE qualifyChildSchedNodeFS #-}
 
-qualifyChildSchedGraph :: String -> [(SchedNode,[SchedNode])] ->
-                          [(SchedNode,[SchedNode])]
-qualifyChildSchedGraph inst edges =
-    let qualifyEdge (n, ns) = (qualifyChildSchedNode inst n,
-                               map (qualifyChildSchedNode inst) ns)
+qualifyChildSchedGraphFS :: FString -> String -> [(SchedNode,[SchedNode])] ->
+                            [(SchedNode,[SchedNode])]
+qualifyChildSchedGraphFS instFS inst edges =
+    let q = qualifyChildSchedNodeFS instFS inst
+        qualifyEdge (n, ns) = (q n, map q ns)
     in  map qualifyEdge edges
 
-qualifyChildConflictGraph :: String -> [(AId,[AId])] -> [(AId,[AId])]
-qualifyChildConflictGraph inst edges =
-    let qualifyEdge (i, is) = (qualifyChildId inst i,
-                               map (qualifyChildId inst) is)
+qualifyChildConflictGraphFS :: FString -> String -> [(AId,[AId])] -> [(AId,[AId])]
+qualifyChildConflictGraphFS instFS inst edges =
+    let q = qualifyChildIdFS instFS inst
+        qualifyEdge (i, is) = (q i, map q is)
     in  map qualifyEdge edges
+
+qualifyChildDRDBGraphFS :: FString -> String -> [(AId,[AId])] -> [(AId,[AId])]
+qualifyChildDRDBGraphFS = qualifyChildConflictGraphFS
 
 qualifyChildDRDBGraph :: String -> [(AId,[AId])] -> [(AId,[AId])]
 qualifyChildDRDBGraph inst edges =

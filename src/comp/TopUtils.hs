@@ -74,7 +74,7 @@ dump :: (PPrint a, NFData a) =>
      -> IO TimeInfo
 dump errh flags t d names a =
         let run = dumpStr errh flags t d names (ppReadable a)
-        in if isNothing (dumpInfo flags d) && (d == DFbinary || d == DFimports)
+        in if isNothing (dumpInfo flags d) && (d == DFbinary || d == DFimports || d == DFsimExpand)
            then run
            else deepseq a run -- force evaluation
 
