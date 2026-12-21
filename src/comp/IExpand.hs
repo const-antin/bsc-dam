@@ -67,7 +67,7 @@ import qualified TIMonad as TM
 import TypeCheck(topExpr)
 import VModInfo
 import Pragma
-import Changed(changedOrId)
+import Changed(Changed(..), changedOrId)
 import ISyntax
 import ISyntaxSubst(eSubst, eSubstClosedBatch, tSubstBatch)
 import IConv(iConvT, iConvExpr)
@@ -341,7 +341,7 @@ iExpand errh flags symt alldefs atf_cache is_noinlined_func pps def@(IDef mi _ _
 
       -- a map that is used by "hToDef" to convert expressions,
       -- replacing the old pointers with the expressions of the new pointers
-      m = IM.fromList [(p, mget (ptran p)) | p <- ptrs0 ]
+      m = IM.union (IM.map mget ptr_map) ptr_expr_map
 
       -- replaces pointers in the insts, rules, and ifcs
       insts' = hToDef m insts
@@ -3083,18 +3083,28 @@ mkApUH f es = do es' <- mapM evalArgUH es
 --
 evalApAccum :: String -> M.Map Id HExpr -> M.Map Id IType -> HExpr -> [Arg] -> G PExpr
 
+-- Helper: true if expression is returned unchanged by toHeap (needs no type
+-- substitution or heap allocation).
+{-# INLINE isTrivialForHeap #-}
+isTrivialForHeap :: HExpr -> Bool
+isTrivialForHeap (IRefT {})              = True
+isTrivialForHeap (ICon _ (ICForeign {})) = False
+isTrivialForHeap (ICon _ (ICDef {}))     = False
+isTrivialForHeap (ICon _ _)              = True
+isTrivialForHeap _                       = False
+
 -- Continue accumulating for ILam with expression argument
 evalApAccum tag exprCtx typeCtx (ILam i t body) (E a : as) = do
-  -- Apply accumulated type variable substitutions to t before allocating the heap cell.
-  -- typeCtx may bind type vars that appear in t (e.g. for polymorphic functions like
-  -- displayHex :: forall a sa. (Bits a sa) => a -> Action, where t = ITVar a until
-  -- the ILAM args have been accumulated into typeCtx).
-  t' <- if M.null typeCtx
-        then return t
+  a' <- if isTrivialForHeap a
+        then return a
         else do
-          norm <- getTypeNormalizerC
-          return $ changedOrId norm (tSubstBatch typeCtx t)
-  a' <- toHeap "apply-accum" t' a (Just i)
+          -- Apply accumulated type variable substitutions to t before allocating the heap cell.
+          t' <- if M.null typeCtx
+                then return t
+                else do
+                  norm <- getTypeNormalizerC
+                  return $ changedOrId norm (tSubstBatch typeCtx t)
+          toHeap "apply-accum" t' a (Just i)
   -- position information is clobbered by this point
   when doDebug $ traceM ("accum apply arg=" ++ ppReadable (a', a))
   evalApAccum "ILam-accum" (M.insert i a' exprCtx) typeCtx body as
@@ -3109,13 +3119,20 @@ evalApAccum tag exprCtx typeCtx e@(ILAM i k body) (T t : as) =
 -- lambda application. Substituting only into `rhs` and extending `exprCtx`
 -- turns O(N^2) eager substitution over the remaining body into O(N).
 evalApAccum tag exprCtx typeCtx (IAps (ILam i t body) [] [rhs]) args = do
-  norm <- getTypeNormalizerC
-  let t'   = if M.null typeCtx
-             then t
-             else changedOrId norm (tSubstBatch typeCtx t)
-      rhs' = eSubstClosedBatch norm exprCtx typeCtx rhs
-  a' <- toHeap "let-accum" t' rhs' (Just i)
-  when doDebug $ traceM ("accum let arg=" ++ ppReadable (a', rhs'))
+  a' <- case rhs of
+          IVar j | Just v <- M.lookup j exprCtx -> return v
+          IRefT {} -> return rhs
+          _ -> do
+            norm <- getTypeNormalizerC
+            let rhs' = eSubstClosedBatch norm exprCtx typeCtx rhs
+            if isTrivialForHeap rhs'
+              then return rhs'
+              else do
+                let t' = if M.null typeCtx
+                         then t
+                         else changedOrId norm (tSubstBatch typeCtx t)
+                toHeap "let-accum" t' rhs' (Just i)
+  when doDebug $ traceM ("accum let arg=" ++ ppReadable (a', rhs))
   evalApAccum "ILet-accum" (M.insert i a' exprCtx) typeCtx body args
 
 -- Direct IVar lookup: zero substitution!
@@ -3161,19 +3178,30 @@ evalApAccum tag exprCtx typeCtx (IAps f@(ICon _ (ICPrim _ PrimIf)) [ty] [c, thn,
       addPredG pc $ evalAp "if-dyn" f (T ty' : E ecnd : E thn' : E els' : args)
 
 -- Direct IAps dispatch: substitute f, ts, es and push directly onto args
--- without allocating an intermediate IAps node (and skipping f when closed).
-evalApAccum tag exprCtx typeCtx (IAps f ts es) args = do
-  norm <- getTypeNormalizerC
-  let !f' = case f of
-              ICon _ (ICDef {}) -> f
-              IRefT {}          -> f
-              IVar i            -> fromMaybe f (M.lookup i exprCtx)
-              _                 -> eSubstClosedBatch norm exprCtx typeCtx f
-      ts' = if M.null typeCtx || null ts
-            then ts
-            else map (\t -> changedOrId norm (tSubstBatch typeCtx t)) ts
-      es' = map (eSubstClosedBatch norm exprCtx typeCtx) es
-  evalAp tag f' (map T ts' ++ map E es' ++ args)
+-- without allocating an intermediate IAps node (and skipping f/es when closed).
+evalApAccum tag exprCtx typeCtx (IAps f ts es) args
+  | M.null typeCtx =
+      let subE e = case e of
+            IVar i            -> fromMaybe e (M.lookup i exprCtx)
+            IRefT {}          -> e
+            ICon _ (ICDef {}) -> e
+            _                 -> eSubstClosedBatch (\_ -> Unchanged) exprCtx M.empty e
+          !f' = subE f
+          es' = map (E . subE) es
+      in evalAp tag f' (map T ts ++ es' ++ args)
+  | otherwise = do
+      norm <- getTypeNormalizerC
+      let subE e = case e of
+            IVar i            -> fromMaybe e (M.lookup i exprCtx)
+            IRefT {}          -> e
+            ICon _ (ICDef {}) -> e
+            _                 -> eSubstClosedBatch norm exprCtx typeCtx e
+          !f' = subE f
+          ts' = if null ts
+                then ts
+                else map (\t -> changedOrId norm (tSubstBatch typeCtx t)) ts
+          es' = map (E . subE) es
+      evalAp tag f' (map T ts' ++ es' ++ args)
 
 -- Hit something else: apply accumulated substitutions if any, then continue
 evalApAccum tag exprCtx typeCtx e args = do
@@ -5452,30 +5480,36 @@ class HeapToDef a where
     hToDef _ x = x
 
 instance HeapToDef a => HeapToDef [a] where
-    collPtrs [] = id
-    collPtrs (x:xs) = collPtrs xs . collPtrs x
+    collPtrs xs !m = foldl' (\ !acc x -> collPtrs x acc) m xs
     hToDef m xs = map (hToDef m) xs
 
 instance (HeapToDef a, HeapToDef b) => HeapToDef (a, b) where
-    collPtrs (a, b) = collPtrs b . collPtrs a
+    collPtrs (a, b) !m = let !m1 = collPtrs a m in collPtrs b m1
     hToDef m (a, b) = (hToDef m a, hToDef m b)
 
 instance (HeapToDef a, HeapToDef b, HeapToDef c) => HeapToDef (a, b, c) where
-    collPtrs (a, b, c) = collPtrs c . collPtrs b . collPtrs a
+    collPtrs (a, b, c) !m =
+        let !m1 = collPtrs a m
+            !m2 = collPtrs b m1
+        in collPtrs c m2
     hToDef m (a, b, c) = (hToDef m a, hToDef m b, hToDef m c)
 
 instance (HeapToDef a, HeapToDef b, HeapToDef c, HeapToDef d) => HeapToDef (a, b, c, d) where
-    collPtrs (a, b, c, d) = collPtrs d . collPtrs c . collPtrs b . collPtrs a
+    collPtrs (a, b, c, d) !m =
+        let !m1 = collPtrs a m
+            !m2 = collPtrs b m1
+            !m3 = collPtrs c m2
+        in collPtrs d m3
     hToDef m (a, b, c, d) = (hToDef m a, hToDef m b, hToDef m c, hToDef m d)
 
 instance HeapToDef HEFace where
-    collPtrs (IEFace i x e rs wp fi)
-        = collPtrs fi .
-          collPtrs wp .
-          collPtrs rs .
-          collPtrs e .
-          collPtrs x .
-          collPtrs i
+    collPtrs (IEFace i x e rs wp fi) !m =
+        let !m1 = collPtrs i m
+            !m2 = collPtrs x m1
+            !m3 = collPtrs e m2
+            !m4 = collPtrs rs m3
+            !m5 = collPtrs wp m4
+        in collPtrs fi m5
     hToDef m (IEFace i x e rs wp fi)
         = (IEFace (hToDef m i) (hToDef m x) (hToDef m e)
                   (hToDef m rs) (hToDef m wp) (hToDef m fi))
@@ -5502,7 +5536,9 @@ instance HeapToDef HDef where
     hToDef m def = iDefMap (hToDef m) def
 
 instance HeapToDef HExpr where
-    collPtrs (IAps f ts es) m = collPtrs (f:es) m
+    collPtrs (IAps f _ es) !m =
+        let !m1 = collPtrs f m
+        in foldl' (\ !acc e -> collPtrs e acc) m1 es
 --    collPtrs (ICon _ (ICStateVar { iVar = iv })) m = collPtrs iv m
     collPtrs (ICon _ (ICLazyArray _ arr _)) m =
         let elem_ty = (undefined :: IType)
@@ -5557,7 +5593,9 @@ instance HeapToDef HRules where
     hToDef m (IRules sps rs) = IRules sps (hToDef m rs)
 
 instance HeapToDef HRule where
-    collPtrs r = collPtrs (irule_body r) . collPtrs (irule_pred r)
+    collPtrs r !m =
+        let !m1 = collPtrs (irule_pred r) m
+        in collPtrs (irule_body r) m1
 
     hToDef m r = r { irule_pred = hToDef m $ irule_pred r ,
                      irule_body = hToDef m $ irule_body r }
