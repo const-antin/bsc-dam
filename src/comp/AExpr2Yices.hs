@@ -60,13 +60,15 @@ initYState str flags doHardFail ds avis rs = do
                    stateMap = M.fromList [(avi_vname avi, avi_vmi avi)
                                             | avi <- avis],
                    proofMap = M.empty,
+                   yExprPairProofMap = M.empty,
 
                    anyId = 0,
                    unknownId = 0,
 
                    defYExprMap = M.empty,
                    portYExprMap = M.empty,
-                   expYExprMap = M.empty
+                   expYExprMap = M.empty,
+                   ruleYExprMap = M.empty
                  })
 
 
@@ -90,6 +92,22 @@ withTraceTest m =
 checkDisjointExpr :: YState -> AExpr -> AExpr -> IO (Maybe Bool, YState)
 checkDisjointExpr s e1 e2 = runStateT (checkDisjointExprM e1 e2) s
 
+checkDisjointYExprPair :: Y.Expr -> Y.Expr -> YM Y.Status
+checkDisjointYExprPair ye1 ye2 = do
+  let yk = if ye1 <= ye2 then (ye1, ye2) else (ye2, ye1)
+  ypmap <- gets yExprPairProofMap
+  case M.lookup yk ypmap of
+    Just r  -> return r
+    Nothing -> do
+      ctx <- gets context
+      liftIO $ Y.ctxPush ctx
+      liftIO $ Y.assert ctx ye1
+      when (ye1 /= ye2) $ liftIO $ Y.assert ctx ye2
+      sat_res <- liftIO $ Y.ctxStatus ctx
+      liftIO $ Y.ctxPop ctx
+      modify (\s -> s { yExprPairProofMap = M.insert yk sat_res (yExprPairProofMap s) })
+      return sat_res
+
 checkDisjointExprM :: AExpr -> AExpr -> YM (Maybe Bool)
 checkDisjointExprM e1 e2 = withTraceTest $ do
   when traceTest $ traceM("comparing exprs: " ++ ppString (e1, e2))
@@ -98,23 +116,8 @@ checkDisjointExprM e1 e2 = withTraceTest $ do
 
   let doProof = do
         (ye1, _) <- convAExpr2YExpr_Force True e1
-        --when traceTest $ traceM("conv1 done")
-        (ye2, _) <- convAExpr2YExpr_Force True e2
-        --when traceTest $ traceM("conv2 done")
-        ctx <- gets context
-
-        -- push a new ctx so that we can cleanly retract some assertions
-        -- (this is more efficient than retracting them individually)
-        liftIO $ Y.ctxPush ctx
-        liftIO $ Y.assert ctx ye1
-        --when traceTest $ traceM("assert1 done")
-        liftIO $ Y.assert ctx ye2
-        --when traceTest $ traceM("assert2 done")
-
-        sat_res <- liftIO $ Y.ctxStatus ctx
-
-        -- retract the assertions
-        liftIO $ Y.ctxPop ctx
+        (ye2, _) <- if e1 == e2 then return (ye1, YBool) else convAExpr2YExpr_Force True e2
+        sat_res <- checkDisjointYExprPair ye1 ye2
         -- memoize the result
         addToProofMap e1 e2 sat_res
         return sat_res
@@ -132,12 +135,26 @@ checkDisjointExprM e1 e2 = withTraceTest $ do
 checkDisjointRulePair :: YState -> (ARuleId, ARuleId) -> IO (Maybe Bool, YState)
 checkDisjointRulePair s rp = runStateT (checkDisjointRulePairM rp) s
 
+getRuleYExpr :: ARuleId -> YM Y.Expr
+getRuleYExpr rid = do
+  rmap <- gets ruleYExprMap
+  case M.lookup rid rmap of
+    Just ye -> return ye
+    Nothing -> do
+      c <- getRuleCond rid
+      (ye, _) <- convAExpr2YExpr_Force True c
+      modify (\s -> s { ruleYExprMap = M.insert rid ye (ruleYExprMap s) })
+      return ye
+
 checkDisjointRulePairM :: (ARuleId, ARuleId) -> YM (Maybe Bool)
-checkDisjointRulePairM (r1, r2) = do
+checkDisjointRulePairM (r1, r2) = withTraceTest $ do
   when traceTest $ traceM("comparing rules: " ++ ppString (r1,r2))
-  c1 <- getRuleCond r1
-  c2 <- getRuleCond r2
-  checkDisjointExprM c1 c2
+  ye1 <- getRuleYExpr r1
+  ye2 <- if r1 == r2 then return ye1 else getRuleYExpr r2
+  sat_res <- checkDisjointYExprPair ye1 ye2
+  return $ case (cvtStatus sat_res) of
+              Just b -> Just (not b)
+              Nothing -> Nothing
 
 getRuleCond :: ARuleId -> YM AExpr
 getRuleCond rid = do
@@ -320,6 +337,7 @@ data YState =
                ruleMap       :: M.Map ARuleId RuleTriple,
                stateMap      :: M.Map AId VModInfo,
                proofMap      :: M.Map (AExpr, AExpr) Y.Status,
+               yExprPairProofMap :: M.Map (Y.Expr, Y.Expr) Y.Status,
 
                anyId         :: Integer,
                unknownId     :: Integer,
@@ -327,7 +345,8 @@ data YState =
                defYExprMap   :: M.Map AId (Y.Expr, YType),
                portYExprMap  :: M.Map AId (Y.Expr, YType),
                -- for expressions which we treat as variables
-               expYExprMap   :: M.Map AExpr (Y.Expr, YType)
+               expYExprMap   :: M.Map AExpr (Y.Expr, YType),
+               ruleYExprMap  :: M.Map ARuleId Y.Expr
               }
 
 type YM = StateT YState IO
@@ -373,16 +392,14 @@ addToPortMap p res = do
 
 addToProofMap :: AExpr -> AExpr -> Y.Status -> YM()
 addToProofMap e1 e2 res = do
-  rmap <- gets proofMap
-  -- insert both orderings for expressions
-  let rmap1 = M.insert (e1,e2) res rmap
-      rmapX = M.insert (e2,e1) res rmap1
-  modify (\s -> s {proofMap = rmapX})
+  let k = if e1 <= e2 then (e1, e2) else (e2, e1)
+  modify (\s -> s { proofMap = M.insert k res (proofMap s) })
 
 lookupProofMap :: AExpr -> AExpr -> YM (Maybe Y.Status)
 lookupProofMap e1 e2 = do
+  let k = if e1 <= e2 then (e1, e2) else (e2, e1)
   rmap <- gets proofMap
-  return $ M.lookup (e1,e2) rmap
+  return $ M.lookup k rmap
 
 
 -- -------------------------

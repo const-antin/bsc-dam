@@ -4,6 +4,7 @@ module DisjointTest(
                     addADefToDisjointTestState,
                     checkDisjointExpr,
                     checkDisjointExprWithCtx,
+                    checkDisjointExprWithCtxInfo,
                     genDisjointSet,
                     RuleDisjointTest
                    ) where
@@ -13,6 +14,7 @@ import qualified Data.Map.Strict as M
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Control.Monad(foldM)
+import Data.Bits(shiftR, shiftL, (.&.))
 import Data.List (foldl', genericIndex)
 
 import Error(ErrorHandle, internalError)
@@ -20,9 +22,10 @@ import Pretty
 import PPrint(PPrint(..), ppReadable)
 
 import Flags
+import Id(dummy_id)
 import ASyntax
 import ASyntaxUtil(AExprs(..), aAnd)
-import Prim(PrimOp(PrimBAnd, PrimBNot, PrimEQ, PrimExtract))
+import Prim(PrimOp(PrimBAnd, PrimBOr, PrimBNot, PrimEQ, PrimExtract, PrimULT, PrimULE))
 import IntLit(IntLit(..))
 import Pragma
 
@@ -46,10 +49,14 @@ type RuleDisjointTest = ARuleId -> ARuleId -> Bool
 data RuleFact = RuleFact
     { rfSupport     :: !IS.IntSet
     , rfPinned      :: !(IM.IntMap Integer)
+    , rfNeqPins     :: !(IM.IntMap (S.Set Integer))
+    , rfBounds      :: !(IM.IntMap (Maybe Integer, Maybe Integer))
     , rfFreeSupport :: !IS.IntSet
     , rfPosDefs     :: !(S.Set AId)
     , rfNegDefs     :: !(S.Set AId)
     , rfExprEqs     :: !(M.Map AExpr Integer)
+    , rfExprNeqs    :: !(M.Map AExpr (S.Set Integer))
+    , rfOrs         :: ![[AExpr]]
     , rfTrivUnsat   :: !Bool
     , rfAllPinned   :: !Bool  -- True iff every conjunct was a pure non-overlapping 0-ary leaf/slice pin
     }
@@ -107,11 +114,10 @@ fastCheckDisjointExprs meta e1 e2
   | isTrue e1 && isTrue e2   = Just False
   | isDirectNeg e1 e2        = Just True
   | otherwise =
-      let (pin, _, _, _, unsat, allPin, _) =
-              collectLeafFacts (dmIdToDef meta) (dmPortMap meta) [e1, e2]
-      in  if unsat
+      let lf = collectLeafFacts (dmIdToDef meta) (dmPortMap meta) [e1, e2]
+      in  if lfUnsat lf
           then Just True
-          else if allPin && noCrossSliceOverlap pin
+          else if lfAllPin lf && noCrossSliceOverlap (lfPin lf)
                then Just False
                else Nothing
   where
@@ -119,33 +125,65 @@ fastCheckDisjointExprs meta e1 e2
     isDirectNeg x (APrim _ _ PrimBNot [y]) = x == y
     isDirectNeg _ _                        = False
 
+checkDisjointExprRaw :: DisjointTestState -> AExpr -> AExpr ->
+                        IO (Maybe Bool, DisjointTestState)
+checkDisjointExprRaw dts e1 e2 =
+    case dts of
+      DTS_Yices meta yices_state -> do
+          (res, yices_state') <- Yices.checkDisjointExpr yices_state e1 e2
+          return (res, DTS_Yices meta yices_state')
+      DTS_STP meta stp_state -> do
+          (res, stp_state') <- STP.checkDisjointExpr stp_state e1 e2
+          return (res, DTS_STP meta stp_state')
+
 checkDisjointExpr :: DisjointTestState -> AExpr -> AExpr ->
                      IO (Maybe Bool, DisjointTestState)
 checkDisjointExpr dts e1 e2 =
     case fastCheckDisjointExprs (getMeta dts) e1 e2 of
       Just b  -> return (Just b, dts)
-      Nothing ->
-        case dts of
-          DTS_Yices meta yices_state -> do
-              (res, yices_state') <- Yices.checkDisjointExpr yices_state e1 e2
-              return (res, DTS_Yices meta yices_state')
-          DTS_STP meta stp_state -> do
-              (res, stp_state') <- STP.checkDisjointExpr stp_state e1 e2
-              return (res, DTS_STP meta stp_state')
+      Nothing -> checkDisjointExprRaw dts e1 e2
 
 checkDisjointExprWithCtx ::
     DisjointTestState -> AExpr -> AExpr -> AExpr -> AExpr ->
     IO (Maybe Bool, DisjointTestState)
-checkDisjointExprWithCtx dts ctx1 ctx2 e1 e2
-  | isTrue e1 && isTrue e2 = checkDisjointExpr dts ctx1 ctx2
-  | otherwise = do
+checkDisjointExprWithCtx dts ctx1 ctx2 e1 e2 = do
+    (res, _, dts') <- checkDisjointExprWithCtxInfo dts ctx1 ctx2 e1 e2
+    return (res, dts')
+
+-- Like checkDisjointExprWithCtx, also returning True iff (e1, e2) was proven
+-- disjoint without needing ctx1/ctx2 (safe to cache context-free across rules).
+checkDisjointExprWithCtxInfo ::
+    DisjointTestState -> AExpr -> AExpr -> AExpr -> AExpr ->
+    IO (Maybe Bool, Bool, DisjointTestState)
+checkDisjointExprWithCtxInfo dts ctx1 ctx2 e1 e2
+  | isTrue e1 && isTrue e2 = do
+      (res, dts') <- checkDisjointExpr dts ctx1 ctx2
+      return (res, False, dts')
+  | isTrue ctx1 && isTrue ctx2 = do
       (res, dts') <- checkDisjointExpr dts e1 e2
-      case res of
-        Just True -> return (res, dts')
-        _ -> do -- try again but with the context included
-                let e1' = aAnd ctx1 e1
-                    e2' = aAnd ctx2 e2
-                checkDisjointExpr dts' e1' e2'
+      return (res, res == Just True, dts')
+  | otherwise =
+      let meta = getMeta dts
+          fast12 = fastCheckDisjointExprs meta e1 e2
+      in case fast12 of
+           Just True -> return (Just True, True, dts)
+           _ ->
+             let e1' = aAnd ctx1 e1
+                 e2' = aAnd ctx2 e2
+             in case fastCheckDisjointExprs meta e1' e2' of
+                  Just b  -> return (Just b, False, dts)
+                  Nothing ->
+                    if e1 == e2 || fast12 == Just False
+                    then do
+                      (res, dts') <- checkDisjointExprRaw dts e1' e2'
+                      return (res, False, dts')
+                    else do
+                      (res, dts') <- checkDisjointExprRaw dts e1 e2
+                      case res of
+                        Just True -> return (res, True, dts')
+                        _         -> do
+                          (res2, dts'') <- checkDisjointExprRaw dts' e1' e2'
+                          return (res2, False, dts'')
 
 -- -------------------------
 
@@ -325,10 +363,71 @@ genDisjointSet dt_state ruleNames pragmas = do
 
       -- Step 6: Check remaining candidate pairs (skipping those already in rset2,
       -- then syntactic pre-filter, then SAT solver).
+      hasPinNeqConflict pins neqs =
+          not (IM.null pins) && not (IM.null neqs) &&
+          IM.foldrWithKey (\k v acc -> acc || case IM.lookup k neqs of
+                                                Just s  -> S.member v s
+                                                Nothing -> False) False pins
+      hasExprNeqConflict eqs neqs =
+          not (M.null eqs) && not (M.null neqs) &&
+          M.foldrWithKey (\k v acc -> acc || case M.lookup k neqs of
+                                               Just s  -> S.member v s
+                                               Nothing -> False) False eqs
+      hasPinBoundConflict pins bnds =
+          not (IM.null pins) && not (IM.null bnds) &&
+          IM.foldrWithKey (\k v acc -> acc || case IM.lookup k bnds of
+                                                Just (mLo, mHi) ->
+                                                    maybe False (v <) mLo || maybe False (v >) mHi
+                                                Nothing -> False) False pins
+      hasBoundBoundConflict b1 b2 =
+          not (IM.null b1) && not (IM.null b2) &&
+          IM.foldrWithKey (\k (lo1, hi1) acc ->
+                             acc || case IM.lookup k b2 of
+                                      Just (lo2, hi2) ->
+                                          (case (lo1, hi2) of { (Just a, Just b) -> a > b; _ -> False }) ||
+                                          (case (lo2, hi1) of { (Just a, Just b) -> a > b; _ -> False })
+                                      Nothing -> False) False b1
+      hasOverlapPinConflict p1 p2 =
+          not (IM.null overlappingLeafIds) && not (IM.null p1) && not (IM.null p2) &&
+          IM.foldrWithKey (\lid1 v1 acc ->
+                             acc || case IM.lookup lid1 overlappingLeafIds of
+                                      Nothing -> False
+                                      Just ovs ->
+                                        let l1 = intToLeaf IM.! lid1
+                                        in any (\lid2 ->
+                                                  case IM.lookup lid2 p2 of
+                                                    Just v2 -> slicesConflict l1 v1 (intToLeaf IM.! lid2) v2
+                                                    Nothing -> False) ovs) False p1
+      orContradictsFact disj rfOther =
+          let baseLf = LeafFacts
+                { lfPin      = IM.foldlWithKey' (\m lid v -> M.insert (intToLeaf IM.! lid) v m) M.empty (rfPinned rfOther)
+                , lfNeqPin   = IM.foldlWithKey' (\m lid s -> M.insert (intToLeaf IM.! lid) s m) M.empty (rfNeqPins rfOther)
+                , lfPosDefs  = rfPosDefs rfOther
+                , lfNegDefs  = rfNegDefs rfOther
+                , lfExprEqs  = rfExprEqs rfOther
+                , lfExprNeqs = rfExprNeqs rfOther
+                , lfBounds   = IM.foldlWithKey' (\m lid b -> M.insert (intToLeaf IM.! lid) b m) M.empty (rfBounds rfOther)
+                , lfOrs      = []
+                , lfUnsat    = False
+                , lfAllPin   = False
+                , lfVis      = S.empty
+                }
+          in all (\br -> lfUnsat (extendLeafFacts (dmIdToDef meta) (dmPortMap meta) baseLf br)) disj
+
       syntacticDisjointRules rf1 rf2 =
           not (S.disjoint (rfPosDefs rf1) (rfNegDefs rf2))
           || not (S.disjoint (rfNegDefs rf1) (rfPosDefs rf2))
           || hasConflictingMap (rfExprEqs rf1) (rfExprEqs rf2)
+          || hasPinNeqConflict (rfPinned rf1) (rfNeqPins rf2)
+          || hasPinNeqConflict (rfPinned rf2) (rfNeqPins rf1)
+          || hasExprNeqConflict (rfExprEqs rf1) (rfExprNeqs rf2)
+          || hasExprNeqConflict (rfExprEqs rf2) (rfExprNeqs rf1)
+          || hasPinBoundConflict (rfPinned rf1) (rfBounds rf2)
+          || hasPinBoundConflict (rfPinned rf2) (rfBounds rf1)
+          || hasBoundBoundConflict (rfBounds rf1) (rfBounds rf2)
+          || hasOverlapPinConflict (rfPinned rf1) (rfPinned rf2)
+          || (not (null (rfOrs rf1)) && any (`orContradictsFact` rf2) (rfOrs rf1))
+          || (not (null (rfOrs rf2)) && any (`orContradictsFact` rf1) (rfOrs rf2))
 
       checkCandPair (rset, st) (i, j) =
           let r1 = ruleVec IM.! i
@@ -387,7 +486,7 @@ data ASupport = DMethod AId AId -- state port
                 deriving (Show, Eq, Ord)
 
 emptyRuleFact :: RuleFact
-emptyRuleFact = RuleFact IS.empty IM.empty IS.empty S.empty S.empty M.empty False True
+emptyRuleFact = RuleFact IS.empty IM.empty IM.empty IM.empty IS.empty S.empty S.empty M.empty M.empty [] False True
 
 isLeafDef :: ASupport -> Bool
 isLeafDef (DDef _ _) = False
@@ -469,71 +568,277 @@ exprToLeaf idToDef portMap depth
         Nothing       -> Nothing
 exprToLeaf idToDef portMap depth e = exprToBaseLeaf idToDef portMap depth e
 
--- Collect pinned 0-ary leaf/slice assignments, positive/negative def IDs, expression
--- equalities, syntactic UNSAT flag, and whether all conjuncts were pure 0-ary leaf/slice pins.
-collectLeafFacts :: M.Map AId ADef -> M.Map AId VModInfo -> [AExpr] ->
-                    (M.Map ASupport Integer, S.Set AId, S.Set AId, M.Map AExpr Integer, Bool, Bool, S.Set AId)
-collectLeafFacts idToDef portMap es0 =
-    foldl' go (M.empty, S.empty, S.empty, M.empty, False, True, S.empty) es0
-  where
-    insertPin k v m u =
-        case M.lookup k m of
-          Just v0 -> (m, u || v0 /= v)
-          Nothing -> (M.insert k v m, u)
+-- Check if two pinned values on overlapping ASupports (same base) conflict on their
+-- overlapping bit range.
+slicesConflict :: ASupport -> Integer -> ASupport -> Integer -> Bool
+slicesConflict l1 v1 l2 v2 =
+    case (l1, l2) of
+      (DBitSlice b1 hi1 lo1, DBitSlice b2 hi2 lo2)
+        | b1 == b2 ->
+            let ovLo = max lo1 lo2
+                ovHi = min hi1 hi2
+            in if ovLo <= ovHi
+               then let w = fromIntegral (ovHi - ovLo + 1) :: Int
+                        mask = (1 `shiftL` w) - 1
+                        bits1 = (v1 `shiftR` fromIntegral (ovLo - lo1)) .&. mask
+                        bits2 = (v2 `shiftR` fromIntegral (ovLo - lo2)) .&. mask
+                    in bits1 /= bits2
+               else False
+        | otherwise -> False
+      (DBitSlice b1 hi1 lo1, b2)
+        | b1 == b2 ->
+            let w = fromIntegral (hi1 - lo1 + 1) :: Int
+                mask = (1 `shiftL` w) - 1
+                bits1 = v1 .&. mask
+                bits2 = (v2 `shiftR` fromIntegral lo1) .&. mask
+            in bits1 /= bits2
+        | otherwise -> False
+      (b1, DBitSlice b2 hi2 lo2)
+        | b1 == b2 ->
+            let w = fromIntegral (hi2 - lo2 + 1) :: Int
+                mask = (1 `shiftL` w) - 1
+                bits1 = (v1 `shiftR` fromIntegral lo2) .&. mask
+                bits2 = v2 .&. mask
+            in bits1 /= bits2
+        | otherwise -> False
+      _ -> l1 == l2 && v1 /= v2
 
-    go st@(_, _, _, _, True, _, _) _ = st
+-- Check if any two distinct keys in the pinned map have conflicting overlapping bits.
+hasSlicePinConflict :: M.Map ASupport Integer -> Bool
+hasSlicePinConflict pin
+  | M.size pin <= 1 = False
+  | otherwise =
+      let byBase = M.foldlWithKey'
+                     (\m k v -> M.insertWith (++) (baseOfSupport k) [(k, v)] m)
+                     M.empty pin
+          grpConflict [] = False
+          grpConflict [_] = False
+          grpConflict ((k1, v1):xs) =
+              any (\(k2, v2) -> slicesConflict k1 v1 k2 v2) xs || grpConflict xs
+      in any grpConflict (M.elems byBase)
+
+data LeafFacts = LeafFacts
+    { lfPin      :: !(M.Map ASupport Integer)
+    , lfNeqPin   :: !(M.Map ASupport (S.Set Integer))
+    , lfPosDefs  :: !(S.Set AId)
+    , lfNegDefs  :: !(S.Set AId)
+    , lfExprEqs  :: !(M.Map AExpr Integer)
+    , lfExprNeqs :: !(M.Map AExpr (S.Set Integer))
+    , lfBounds   :: !(M.Map ASupport (Maybe Integer, Maybe Integer))
+    , lfOrs      :: ![[AExpr]]
+    , lfUnsat    :: !Bool
+    , lfAllPin   :: !Bool
+    , lfVis      :: !(S.Set AId)
+    }
+
+emptyLeafFacts :: LeafFacts
+emptyLeafFacts = LeafFacts M.empty M.empty S.empty S.empty M.empty M.empty M.empty [] False True S.empty
+
+extendLeafFacts :: M.Map AId ADef -> M.Map AId VModInfo -> LeafFacts -> AExpr -> LeafFacts
+extendLeafFacts idToDef portMap st0 e0 = go st0 e0
+  where
+    insertPin k v m neqs bnds u =
+        let uNeq = case M.lookup k neqs of
+                     Just s  -> S.member v s
+                     Nothing -> False
+            uBnd = case M.lookup k bnds of
+                     Just (mLo, mHi) -> maybe False (v <) mLo || maybe False (v >) mHi
+                     Nothing         -> False
+        in case M.lookup k m of
+             Just v0 -> (m, u || v0 /= v || uNeq || uBnd)
+             Nothing -> (M.insert k v m, u || uNeq || uBnd)
+
+    insertNeq k v m pins u =
+        let uPin = case M.lookup k pins of
+                     Just v0 -> v0 == v
+                     Nothing -> False
+            m' = M.insertWith S.union k (S.singleton v) m
+        in (m', u || uPin)
+
+    insertExprEq k v m neqs u =
+        let uNeq = case M.lookup k neqs of
+                     Just s  -> S.member v s
+                     Nothing -> False
+        in case M.lookup k m of
+             Just v0 -> (m, u || v0 /= v || uNeq)
+             Nothing -> (M.insert k v m, u || uNeq)
+
+    insertExprNeq k v m eqs u =
+        let uEq = case M.lookup k eqs of
+                    Just v0 -> v0 == v
+                    Nothing -> False
+            m' = M.insertWith S.union k (S.singleton v) m
+        in (m', u || uEq)
+
+    insertBound k newLo newHi bnds pins u =
+        let (oldLo, oldHi) = M.findWithDefault (Nothing, Nothing) k bnds
+            lo' = case (oldLo, newLo) of
+                    (Just a, Just b) -> Just (max a b)
+                    (Just a, Nothing) -> Just a
+                    (Nothing, Just b) -> Just b
+                    (Nothing, Nothing) -> Nothing
+            hi' = case (oldHi, newHi) of
+                    (Just a, Just b) -> Just (min a b)
+                    (Just a, Nothing) -> Just a
+                    (Nothing, Just b) -> Just b
+                    (Nothing, Nothing) -> Nothing
+            uRange = case (lo', hi') of
+                       (Just a, Just b) -> a > b
+                       _                -> False
+            uPin = case M.lookup k pins of
+                     Just v0 -> maybe False (v0 <) lo' || maybe False (v0 >) hi'
+                     Nothing -> False
+        in (M.insert k (lo', hi') bnds, u || uRange || uPin)
+
+    mkNot x = APrim dummy_id aTBool PrimBNot [x]
+
+    go st _ | lfUnsat st = st
     go st e
-      | isFalse e = let (pin, p, n, eqs, _, _, vis) = st in (pin, p, n, eqs, True, False, vis)
+      | isFalse e = st { lfUnsat = True, lfAllPin = False }
       | isTrue e  = st
-    go (pin, p, n, eqs, u, ap, vis) (ASDef _ i) =
-        let u' = u || S.member i n
-            p' = S.insert i p
-        in  if u' || S.member i vis
-            then (pin, p', n, eqs, u', ap, vis)
-            else case M.lookup i idToDef of
-                   Just (ADef _ _ rhs _) -> go (pin, p', n, eqs, u', ap, S.insert i vis) rhs
-                   Nothing               -> (pin, p', n, eqs, u', False, S.insert i vis)
+    go st (ASDef _ i) =
+        let u' = lfUnsat st || S.member i (lfNegDefs st)
+            p' = S.insert i (lfPosDefs st)
+        in if u' || S.member i (lfVis st)
+           then st { lfPosDefs = p', lfUnsat = u' }
+           else case M.lookup i idToDef of
+                  Just (ADef _ _ rhs _) ->
+                      go (st { lfPosDefs = p', lfUnsat = u', lfVis = S.insert i (lfVis st) }) rhs
+                  Nothing ->
+                      st { lfPosDefs = p', lfUnsat = u', lfAllPin = False, lfVis = S.insert i (lfVis st) }
     go st (APrim _ _ PrimBAnd es) = foldl' go st es
-    go (pin, p, n, eqs, u, ap, vis) (APrim _ _ PrimBNot [inner])
-      | isTrue inner  = (pin, p, n, eqs, True, False, vis)
-      | isFalse inner = (pin, p, n, eqs, u, ap, vis)
-      | APrim _ _ PrimBNot [inner2] <- inner = go (pin, p, n, eqs, u, ap, vis) inner2
+    go st e@(APrim _ _ PrimBOr es) =
+        let (eqs', u1) = insertExprEq e 1 (lfExprEqs st) (lfExprNeqs st) (lfUnsat st)
+            ors' = if length es >= 2 && length es <= 8 then es : lfOrs st else lfOrs st
+        in st { lfExprEqs = eqs', lfOrs = ors', lfUnsat = u1, lfAllPin = False }
+    go st (APrim _ _ PrimBNot [inner])
+      | isTrue inner  = st { lfUnsat = True, lfAllPin = False }
+      | isFalse inner = st
+      | APrim _ _ PrimBNot [inner2] <- inner = go st inner2
+      | APrim _ _ PrimBOr es <- inner = foldl' go st (map mkNot es)
       | otherwise =
           let (n', u1) = case inner of
-                           ASDef _ i -> (S.insert i n, u || S.member i p)
-                           _         -> (n, u)
-          in  case inner of
-                ASDef _ i | Just (ADef _ _ (APrim _ _ PrimBNot [inner2]) _) <- M.lookup i idToDef ->
-                    go (pin, p, n', eqs, u1, ap, vis) inner2
-                _ -> case exprToLeaf idToDef portMap 8 inner of
-                       Just leaf ->
-                           let (pin', u2) = insertPin leaf 0 pin u1
-                           in  (pin', p, n', eqs, u2, ap, vis)
-                       Nothing ->
-                           let (eqs', u2) = insertPin inner 0 eqs u1
-                           in  (pin, p, n', eqs', u2, False, vis)
-    go (pin, p, n, eqs, u, ap, vis) (APrim _ _ PrimEQ [lhs, ASInt _ _ (IntLit _ _ v)]) =
-        let (eqs', u1) = insertPin lhs v eqs u
-        in  case exprToLeaf idToDef portMap 8 lhs of
-              Just leaf ->
-                  let (pin', u2) = insertPin leaf v pin u1
-                  in  (pin', p, n, eqs', u2, ap, vis)
-              Nothing -> (pin, p, n, eqs', u1, False, vis)
-    go (pin, p, n, eqs, u, ap, vis) (APrim _ _ PrimEQ [ASInt _ _ (IntLit _ _ v), rhs]) =
-        let (eqs', u1) = insertPin rhs v eqs u
-        in  case exprToLeaf idToDef portMap 8 rhs of
-              Just leaf ->
-                  let (pin', u2) = insertPin leaf v pin u1
-                  in  (pin', p, n, eqs', u2, ap, vis)
-              Nothing -> (pin, p, n, eqs', u1, False, vis)
-    go (pin, p, n, eqs, u, ap, vis) e =
+                           ASDef _ i -> (S.insert i (lfNegDefs st), lfUnsat st || S.member i (lfPosDefs st))
+                           _         -> (lfNegDefs st, lfUnsat st)
+              st1 = st { lfNegDefs = n', lfUnsat = u1 }
+          in if u1 then st1
+             else case inner of
+                    ASDef _ i | Just (ADef _ _ rhs _) <- M.lookup i idToDef ->
+                        case rhs of
+                          APrim _ _ PrimBNot [inner2] -> go st1 inner2
+                          APrim _ _ PrimBOr es        -> foldl' go st1 (map mkNot es)
+                          APrim _ _ PrimEQ [lhs, ASInt _ _ (IntLit _ _ v)] ->
+                              handleNotEq st1 inner lhs v
+                          APrim _ _ PrimEQ [ASInt _ _ (IntLit _ _ v), rhs'] ->
+                              handleNotEq st1 inner rhs' v
+                          APrim _ _ PrimULT [lhs, ASInt _ _ (IntLit _ _ c)] ->
+                              handleNotULT st1 inner lhs c
+                          APrim _ _ PrimULE [lhs, ASInt _ _ (IntLit _ _ c)] ->
+                              handleNotULE st1 inner lhs c
+                          _ -> handleNotLeafOrExpr st1 inner
+                    APrim _ _ PrimEQ [lhs, ASInt _ _ (IntLit _ _ v)] ->
+                        handleNotEq st1 inner lhs v
+                    APrim _ _ PrimEQ [ASInt _ _ (IntLit _ _ v), rhs'] ->
+                        handleNotEq st1 inner rhs' v
+                    APrim _ _ PrimULT [lhs, ASInt _ _ (IntLit _ _ c)] ->
+                        handleNotULT st1 inner lhs c
+                    APrim _ _ PrimULE [lhs, ASInt _ _ (IntLit _ _ c)] ->
+                        handleNotULE st1 inner lhs c
+                    _ -> handleNotLeafOrExpr st1 inner
+    go st e@(APrim _ _ PrimEQ [lhs, ASInt _ _ (IntLit _ _ v)]) =
+        let (eqs1, u0) = insertExprEq e 1 (lfExprEqs st) (lfExprNeqs st) (lfUnsat st)
+            (eqs2, u1) = insertExprEq lhs v eqs1 (lfExprNeqs st) u0
+        in case exprToLeaf idToDef portMap 8 lhs of
+             Just leaf ->
+                 let (pin', u2) = insertPin leaf v (lfPin st) (lfNeqPin st) (lfBounds st) u1
+                 in st { lfPin = pin', lfExprEqs = eqs2, lfUnsat = u2 }
+             Nothing -> st { lfExprEqs = eqs2, lfUnsat = u1, lfAllPin = False }
+    go st e@(APrim _ _ PrimEQ [ASInt _ _ (IntLit _ _ v), rhs]) =
+        let (eqs1, u0) = insertExprEq e 1 (lfExprEqs st) (lfExprNeqs st) (lfUnsat st)
+            (eqs2, u1) = insertExprEq rhs v eqs1 (lfExprNeqs st) u0
+        in case exprToLeaf idToDef portMap 8 rhs of
+             Just leaf ->
+                 let (pin', u2) = insertPin leaf v (lfPin st) (lfNeqPin st) (lfBounds st) u1
+                 in st { lfPin = pin', lfExprEqs = eqs2, lfUnsat = u2 }
+             Nothing -> st { lfExprEqs = eqs2, lfUnsat = u1, lfAllPin = False }
+    go st e@(APrim _ _ PrimULT [lhs, ASInt _ _ (IntLit _ _ c)]) =
+        let (eqs1, u0) = insertExprEq e 1 (lfExprEqs st) (lfExprNeqs st) (lfUnsat st)
+        in if c <= 0
+           then st { lfExprEqs = eqs1, lfUnsat = True, lfAllPin = False }
+           else case exprToLeaf idToDef portMap 8 lhs of
+                  Just leaf ->
+                      let (bnds', u1) = insertBound leaf Nothing (Just (c - 1)) (lfBounds st) (lfPin st) u0
+                      in st { lfExprEqs = eqs1, lfBounds = bnds', lfUnsat = u1, lfAllPin = False }
+                  Nothing -> st { lfExprEqs = eqs1, lfUnsat = u0, lfAllPin = False }
+    go st e@(APrim _ _ PrimULE [lhs, ASInt _ _ (IntLit _ _ c)]) =
+        let (eqs1, u0) = insertExprEq e 1 (lfExprEqs st) (lfExprNeqs st) (lfUnsat st)
+        in case exprToLeaf idToDef portMap 8 lhs of
+             Just leaf ->
+                 let (bnds', u1) = insertBound leaf Nothing (Just c) (lfBounds st) (lfPin st) u0
+                 in st { lfExprEqs = eqs1, lfBounds = bnds', lfUnsat = u1, lfAllPin = False }
+             Nothing -> st { lfExprEqs = eqs1, lfUnsat = u0, lfAllPin = False }
+    go st e =
         case exprToLeaf idToDef portMap 8 e of
           Just leaf ->
-              let (pin', u1) = insertPin leaf 1 pin u
-              in  (pin', p, n, eqs, u1, ap, vis)
+              let (pin', u1) = insertPin leaf 1 (lfPin st) (lfNeqPin st) (lfBounds st) (lfUnsat st)
+              in st { lfPin = pin', lfUnsat = u1 }
           Nothing ->
-              let (eqs', u1) = insertPin e 1 eqs u
-              in  (pin, p, n, eqs', u1, False, vis)
+              let (eqs', u1) = insertExprEq e 1 (lfExprEqs st) (lfExprNeqs st) (lfUnsat st)
+              in st { lfExprEqs = eqs', lfUnsat = u1, lfAllPin = False }
+
+    handleNotLeafOrExpr st1 inner =
+        case exprToLeaf idToDef portMap 8 inner of
+          Just leaf ->
+              let (pin', u2) = insertPin leaf 0 (lfPin st1) (lfNeqPin st1) (lfBounds st1) (lfUnsat st1)
+              in st1 { lfPin = pin', lfUnsat = u2 }
+          Nothing ->
+              let (eqs', u2) = insertExprEq inner 0 (lfExprEqs st1) (lfExprNeqs st1) (lfUnsat st1)
+              in st1 { lfExprEqs = eqs', lfUnsat = u2, lfAllPin = False }
+
+    handleNotEq st1 inner lhs v =
+        let (eqs', u1) = insertExprEq inner 0 (lfExprEqs st1) (lfExprNeqs st1) (lfUnsat st1)
+            (eneqs', u2) = insertExprNeq lhs v (lfExprNeqs st1) eqs' u1
+        in case exprToLeaf idToDef portMap 8 lhs of
+             Just leaf ->
+                 let (neqs', u3) = insertNeq leaf v (lfNeqPin st1) (lfPin st1) u2
+                 in st1 { lfNeqPin = neqs', lfExprEqs = eqs', lfExprNeqs = eneqs', lfUnsat = u3, lfAllPin = False }
+             Nothing ->
+                 st1 { lfExprEqs = eqs', lfExprNeqs = eneqs', lfUnsat = u2, lfAllPin = False }
+
+    handleNotULT st1 inner lhs c =
+        let (eqs', u1) = insertExprEq inner 0 (lfExprEqs st1) (lfExprNeqs st1) (lfUnsat st1)
+        in case exprToLeaf idToDef portMap 8 lhs of
+             Just leaf ->
+                 let (bnds', u2) = insertBound leaf (Just c) Nothing (lfBounds st1) (lfPin st1) u1
+                 in st1 { lfExprEqs = eqs', lfBounds = bnds', lfUnsat = u2, lfAllPin = False }
+             Nothing -> st1 { lfExprEqs = eqs', lfUnsat = u1, lfAllPin = False }
+
+    handleNotULE st1 inner lhs c =
+        let (eqs', u1) = insertExprEq inner 0 (lfExprEqs st1) (lfExprNeqs st1) (lfUnsat st1)
+        in case exprToLeaf idToDef portMap 8 lhs of
+             Just leaf ->
+                 let (bnds', u2) = insertBound leaf (Just (c + 1)) Nothing (lfBounds st1) (lfPin st1) u1
+                 in st1 { lfExprEqs = eqs', lfBounds = bnds', lfUnsat = u2, lfAllPin = False }
+             Nothing -> st1 { lfExprEqs = eqs', lfUnsat = u1, lfAllPin = False }
+
+-- Collect pinned 0-ary leaf/slice assignments, negated equalities, unsigned bounds,
+-- positive/negative def IDs, expression equalities, small disjunctions, syntactic UNSAT
+-- flag, and whether all conjuncts were pure 0-ary leaf/slice pins.
+collectLeafFacts :: M.Map AId ADef -> M.Map AId VModInfo -> [AExpr] -> LeafFacts
+collectLeafFacts idToDef portMap es0 =
+    let st0 = foldl' (extendLeafFacts idToDef portMap) emptyLeafFacts es0
+        st1 = if not (lfUnsat st0) && hasSlicePinConflict (lfPin st0)
+              then st0 { lfUnsat = True, lfAllPin = False }
+              else st0
+        st2 = if not (lfUnsat st1) && not (null (lfOrs st1))
+              then let base = st1 { lfOrs = [] }
+                       branchDead br =
+                           let s = extendLeafFacts idToDef portMap base br
+                           in lfUnsat s || hasSlicePinConflict (lfPin s)
+                       anyOrDead = any (all branchDead) (lfOrs st1)
+                   in if anyOrDead then st1 { lfUnsat = True, lfAllPin = False } else st1
+              else st1
+    in st2
 
 buildDisjointMeta :: [ADef] -> [AVInst] -> [(ARuleId, [AExpr], Maybe ARuleId)] -> DisjointMeta
 buildDisjointMeta adefs avis rs =
@@ -626,28 +931,43 @@ buildDisjointMeta adefs avis rs =
 
     buildRuleFact (rfAcc, internSt) (rid, es0, _) =
         let sup = M.findWithDefault IS.empty rid supportMap
-            (pinRaw, posD, negD, eqs, unsat, allPinRaw, _) =
-                collectLeafFacts idToDef portMap es0
-            allPin = allPinRaw && noCrossSliceOverlap pinRaw
-            (pinInt, internSt') =
+            lf = collectLeafFacts idToDef portMap es0
+            allPin = lfAllPin lf && noCrossSliceOverlap (lfPin lf)
+            (pinInt, internSt1) =
                 M.foldlWithKey'
                   (\(im, st) k v ->
                      let (lid, st') = internLeaf st k
                      in  (IM.insert lid v im, st'))
-                  (IM.empty, internSt) pinRaw
+                  (IM.empty, internSt) (lfPin lf)
+            (neqInt, internSt2) =
+                M.foldlWithKey'
+                  (\(im, st) k s ->
+                     let (lid, st') = internLeaf st k
+                     in  (IM.insert lid s im, st'))
+                  (IM.empty, internSt1) (lfNeqPin lf)
+            (bndInt, internSt3) =
+                M.foldlWithKey'
+                  (\(im, st) k b ->
+                     let (lid, st') = internLeaf st k
+                     in  (IM.insert lid b im, st'))
+                  (IM.empty, internSt2) (lfBounds lf)
             pinnedKeySet = IM.keysSet pinInt
             freeSup = IS.difference sup pinnedKeySet
             rf = RuleFact
                    { rfSupport     = sup
                    , rfPinned      = pinInt
+                   , rfNeqPins     = neqInt
+                   , rfBounds      = bndInt
                    , rfFreeSupport = freeSup
-                   , rfPosDefs     = posD
-                   , rfNegDefs     = negD
-                   , rfExprEqs     = eqs
-                   , rfTrivUnsat   = unsat
+                   , rfPosDefs     = lfPosDefs lf
+                   , rfNegDefs     = lfNegDefs lf
+                   , rfExprEqs     = lfExprEqs lf
+                   , rfExprNeqs    = lfExprNeqs lf
+                   , rfOrs         = lfOrs lf
+                   , rfTrivUnsat   = lfUnsat lf
                    , rfAllPinned   = allPin
                    }
-        in  (M.insert rid rf rfAcc, internSt')
+        in  (M.insert rid rf rfAcc, internSt3)
 
 -- -------------------------
 getMeta :: DisjointTestState -> DisjointMeta
