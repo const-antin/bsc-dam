@@ -3,7 +3,7 @@
 {-# OPTIONS_GHC -Werror -fwarn-incomplete-patterns #-}
 module GenABin(genABinFile, readABinFile) where
 
-import Error(internalError, ErrMsg(..), ErrorHandle, bsErrorUnsafe)
+import Error(internalError, ErrMsg(..), ErrorHandle, bsError, bsErrorUnsafe)
 import Position
 
 --import Time(ClockTime)
@@ -21,8 +21,12 @@ import Verilog
 
 import ABin
 import BinData
-import FileIOUtil(writeBinaryFileCatch)
+import FileIOUtil(checkDirectory)
+import FileNameUtil(getRelativeFilePath)
 
+import qualified Control.Exception as CE
+import System.IO(IOMode(WriteMode), withBinaryFile)
+import System.IO.Error(ioeGetErrorString)
 import qualified Data.Set as S
 import qualified Data.Map as M
 import qualified Data.Text as T
@@ -33,15 +37,23 @@ import qualified Data.ByteString as B
 
 -- .ba file tag -- change this whenever the .ba format changes
 -- See also GenBin.header
-header :: [Byte]
-header = B.unpack $ TE.encodeUtf8 $ T.pack "bsc-ba-20260712-1"
-
 headerBS :: B.ByteString
-headerBS = B.pack header
+headerBS = TE.encodeUtf8 $ T.pack "bsc-ba-20260712-1"
 
 genABinFile :: ErrorHandle -> String -> ABin -> IO ()
-genABinFile errh fn abin =
-    writeBinaryFileCatch errh fn (header ++ encode abin)
+genABinFile errh fn abin = do
+    checkDirectory fn handleErr
+    CE.catch
+      (withBinaryFile fn WriteMode $ \hdl -> do
+          B.hPut hdl headerBS
+          encodeToHandle hdl abin)
+      handleErr
+  where
+    handleErr :: CE.IOException -> IO ()
+    handleErr ioe =
+        let fname_rel = getRelativeFilePath fn
+            io_msg = ioeGetErrorString ioe
+        in  bsError errh [(noPosition, EFileWriteFailure fname_rel io_msg)]
 
 readABinFile :: ErrorHandle -> String -> B.ByteString -> (ABin, String)
 readABinFile errh nm s =

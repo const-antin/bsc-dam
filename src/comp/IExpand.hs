@@ -33,7 +33,8 @@ import System.IO(Handle, BufferMode(..), IOMode(..), stdout, stderr,
                  hSetBuffering, hIsOpen, hIsClosed)
 import System.FilePath(isRelative)
 import qualified Data.Array as Array
-import qualified Data.IntMap as IM
+import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import qualified Data.Map as M
 import qualified Data.Set as S
 import Debug.Trace(traceM)
@@ -561,11 +562,20 @@ eqPtrs heap ptrs =
                 case (getHeapCell p) of
                 HNF { hc_pexpr = P _ e } -> e
                 e -> internalError ("eqPtrs.heapOf " ++ ppReadable e)
-        hptrs (IAps f _ es) = foldr (union . hptrs) [] (f:es)
-        hptrs (ICon _ (ICStateVar { iVar = IStateVar { isv_iargs = es } }))
-                            = foldr (union . hptrs) [] es
-        hptrs (IRefT _ p _ _) = [p]
-        hptrs _ = []
+        -- Collect unique heap pointers in first-occurrence order in O(K log K)
+        -- instead of O(K^2) Data.List.union.
+        hptrs :: HExpr -> [HeapPointer]
+        hptrs expr = reverse (snd (go IS.empty [] expr))
+          where
+            go !seen acc (IAps f _ es) =
+                foldl' (\(!s, a) e -> go s a e) (go seen acc f) es
+            go !seen acc (ICon _ (ICStateVar { iVar = IStateVar { isv_iargs = es } })) =
+                foldl' (\(!s, a) e -> go s a e) (seen, acc) es
+            go !seen acc (IRefT _ p _ _)
+                | p `IS.member` seen = (seen, acc)
+                | otherwise          = (IS.insert p seen, p : acc)
+            go !seen acc _ = (seen, acc)
+
         g = [(p, hptrs (heapOf p)) | p <- ptrs ]
         -- tSortInt (Data.Graph), not SCC.tsort: the two sorts break ties
         -- between independent nodes differently, and the tie order decides
@@ -579,7 +589,29 @@ eqPtrs heap ptrs =
                                             (concatMap (ppReadable . heapCellToHExpr . getHeapCell)
                                                     (concatMap id iss)))
                 Right ps -> ps
-        step p (!dsm, !ptrm) =
+
+        -- Fast structural hash consistent with Eq HExpr (cmpE) to bucket CSE
+        -- lookups in an IntMap and avoid O(log N) deep Ord HExpr comparisons.
+        mix :: Int -> Int -> Int
+        mix !h !x = h * 16777619 + x + 0x9e3779b9
+        hashHExpr :: HExpr -> Int
+        hashHExpr (IRefT _ p _ _) = mix 1 p
+        hashHExpr (IAps f _ es) =
+            foldl' (\ !h e -> mix h (hashHExpr e)) (mix 2 (hashHExpr f)) es
+        hashHExpr (ICon _ ic) =
+            case ic of
+              ICPrim _ op      -> mix 10 (fromEnum op)
+              ICInt _ il       -> mix 11 (fromInteger (ilValue il))
+              ICSel _ sn _     -> mix 12 (fromInteger sn)
+              ICStateVar _ sv  -> mix 13 (isv_uid sv)
+              ICCon _ ci       -> mix 14 (fromInteger (conNo ci))
+              ICTuple _ fs     -> mix 15 (length fs)
+              _                -> 16
+        hashHExpr (ILam _ _ e) = mix 3 (hashHExpr e)
+        hashHExpr (ILAM _ _ e) = mix 4 (hashHExpr e)
+        hashHExpr (IVar _)     = 5
+
+        step p (!dsm, !canonRev, !ptrm) =
                 let e = sub (heapOf p)
                     sub (IAps f ts es) = IAps (sub f) ts (map sub es)
                     sub e@(IRefT t i _ _) =
@@ -588,10 +620,18 @@ eqPtrs heap ptrs =
                         -- hd_ref errors because we don't use it once we have the iheap
                         Just i' -> IRefT t i' (internalError "eqPtrs ref") (internalError "eqPtrs ref")
                     sub e = e
-                in  case M.lookup e dsm of
-                    Nothing -> (M.insert e p dsm, ptrm)
-                    Just h -> (dsm, IM.insert p h ptrm)
-        (dsm0, ptrm0) = foldl' (flip step) (M.empty, IM.empty) ptrs'
+                    !h = hashHExpr e
+                in  case IM.lookup h dsm of
+                      Nothing ->
+                          (IM.insert h [(e, p)] dsm, p : canonRev, ptrm)
+                      Just bucket ->
+                          case lookup e bucket of
+                            Nothing ->
+                                (IM.insert h ((e, p) : bucket) dsm, p : canonRev, ptrm)
+                            Just h_ptr ->
+                                (dsm, canonRev, IM.insert p h_ptr ptrm)
+        (_, canonRev0, ptrm0) = foldl' (flip step) (IM.empty, [], IM.empty) ptrs'
+        canon0 = reverse canonRev0
 
         -- Pass 2: pick the best-named pointer per equivalence class as
         -- the canonical, instead of whichever pointer pass-1 happened to
@@ -618,25 +658,22 @@ eqPtrs heap ptrs =
         -- Bluesim symbol table and VCD.  A hidden canonical therefore
         -- stays canonical; pass 2 may only improve WHICH visible name
         -- is used, never create a newly-visible def.
-        improve e c0 (!dsm, !ptrm) | rankOf c0 < 1 = (dsm, ptrm)
-        improve e c0 (!dsm, !ptrm) =
-            let cls    = S.insert (rankOf c0, c0)
-                           (IM.findWithDefault S.empty c0 revPtrm)
-                (_, c) = S.findMax cls
-            in  if c == c0
-                then (dsm, ptrm)
-                else ( M.insert e c dsm
-                     , IM.delete c $
-                       S.foldl' (\m (_, p) -> IM.insert p c m) ptrm cls )
+        improve (!cs, !ptrm) c0
+          | rankOf c0 < 1 = (c0 : cs, ptrm)
+          | otherwise =
+              case IM.lookup c0 revPtrm of
+                Nothing -> (c0 : cs, ptrm)
+                Just rcls ->
+                  let cls    = S.insert (rankOf c0, c0) rcls
+                      (_, c) = S.findMax cls
+                  in  if c == c0
+                      then (c0 : cs, ptrm)
+                      else ( c : cs
+                           , IM.delete c $
+                             S.foldl' (\m (_, p) -> IM.insert p c m) ptrm cls )
 
-        (dsm, ptrm) = M.foldlWithKey'
-                        (\acc e c0 -> improve e c0 acc)
-                        (dsm0, ptrm0)
-                        dsm0
-    in  --traces (show (length ptrs, length (M.elems dsm))) $
-        --traces (show (IM.toList ptrm)) $
-        --traces (show (M.elems dsm)) $
-        (M.elems dsm, ptrm)
+        (canonRev, ptrm) = foldl' improve ([], ptrm0) canon0
+    in  (reverse canonRev, ptrm)
 
 
 -----------------------------------------------------------------------------
@@ -2194,7 +2231,7 @@ evalPTerm m op =
        return (res, res_m')
     (PSel idx idx_sz es) -> do
        let foldFn (ews_acc, m_acc) e = do
-               (ew, m_acc') <- evalPred' m e
+               (ew, m_acc') <- evalPred' m_acc e
                return ((ew:ews_acc), m_acc')
        (rev_ews, m1) <- foldM foldFn ([], m) es
        let (es', wss) = unzip (reverse rev_ews)
@@ -3019,8 +3056,11 @@ evalApAccum tag exprCtx typeCtx (ILam i t body) (E a : as) = do
   -- typeCtx may bind type vars that appear in t (e.g. for polymorphic functions like
   -- displayHex :: forall a sa. (Bits a sa) => a -> Action, where t = ITVar a until
   -- the ILAM args have been accumulated into typeCtx).
-  norm <- getTypeNormalizerC
-  let t' = changedOrId norm (tSubstBatch typeCtx t)
+  t' <- if M.null typeCtx
+        then return t
+        else do
+          norm <- getTypeNormalizerC
+          return $ changedOrId norm (tSubstBatch typeCtx t)
   a' <- toHeap "apply-accum" t' a (Just i)
   -- position information is clobbered by this point
   when doDebug $ traceM ("accum apply arg=" ++ ppReadable (a', a))
@@ -4896,7 +4936,7 @@ pushBNot' pos fe visited e = do
       _ -> do
        let visited' = maybe visited (\k -> S.insert k visited) mkey
        cache <- getBNotCache
-       case (mkey >>= \k -> M.lookup k cache) of
+       case (mkey >>= \k -> IM.lookup k cache) of
         Just r -> deliver pe r
         Nothing -> do
           P pres res <-
