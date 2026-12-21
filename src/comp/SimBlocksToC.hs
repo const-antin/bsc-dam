@@ -1,4 +1,5 @@
 module SimBlocksToC ( simBlocksToC
+                    , simCOptAndBlocksToC
                     , SBMap
                     , mkSchedName
                     ) where
@@ -15,7 +16,9 @@ import Text.Read(readMaybe)
 import qualified Data.ByteString.Builder as BB
 import qualified Data.Map as M
 import qualified Data.Set as S
-import ParUtil(parMapIO)
+import ParUtil(parMapIO, parMapNF)
+import ABinUtil(InstModMap)
+import SimCOpt(prepareSimCOpt, optSimCCBlock, optSimCCScheds)
 
 import ErrorUtil(internalError)
 import Flags
@@ -47,6 +50,63 @@ ordNub = go S.empty
       | S.member x seen = go seen xs
       | otherwise       = x : go (S.insert x seen) xs
 
+-- Strip heavy AST fields from a SimCCBlock for metadata-only SBMap lookups
+-- (allowing GC to reclaim each module's rules/methods/defs immediately after codegen).
+stripBlockForMeta :: SimCCBlock -> SimCCBlock
+stripBlockForMeta sb =
+    sb { sb_publicDefs  = []
+       , sb_privateDefs = []
+       , sb_taskDefs    = []
+       , sb_methodPorts = []
+       , sb_rules       = []
+       , sb_methods     = []
+       }
+
+-- Compute signal-to-clock-domain map for VCD generation (skipped when noVcd is True).
+computeClkMap :: Bool -> SBMap -> [SimCCSched] -> [SimCCClockGroup] ->
+                 M.Map SBId (M.Map (Bool, AId) ClockDomain)
+computeClkMap True _ _ _ = M.empty
+computeClkMap False sb_map scheds clk_groups =
+    let sub_id_set = S.fromList [ i | sb <- M.elems sb_map, (i, _, _) <- sb_state sb ]
+        top_mod_id = find (\k -> not (isPrimBlock k) && not (S.member k sub_id_set)) (M.keys sb_map)
+        clk_dom_maps =
+            [ (aclock_osc (grp_canonical g),
+               M.fromListWith (\_ old -> old) [ (getIdQual i2, d) | (i2, d) <- grp_instances g ])
+            | g <- clk_groups
+            ]
+        lookupDom (c, i) =
+            let q1  = getIdQualString i
+                q1' = mkFString $ if q1 == "top" then "" else drop 4 q1
+            in do (_, domMap) <- find (\(osc, _) -> osc == c) clk_dom_maps
+                  M.lookup q1' domMap
+        state_child_map =
+            M.map (\sb -> M.fromList [ (getIdString x, i') | (i', x, _) <- sb_state sb ]) sb_map
+        parDefsWritten stmts =
+            let n = length stmts
+            in if n < 1024
+               then concatMap defs_written stmts
+               else let chunkSz = max 256 ((n + 15) `div` 16)
+                        splitC [] = []
+                        splitC xs = let (h, t) = splitAt chunkSz xs in h : splitC t
+                    in concat (parMapNF (concatMap defs_written) (splitC stmts))
+        maps = [ M.singleton sbid [(fromJust d, ordNub (mapSnd unQualId ids_in_instance))]
+               | (SimCCSched clk _ fn _) <- scheds
+               , let ids_written = parDefsWritten (sf_body fn)
+               , let sorted_ids = sortBy (compare `on` (getIdQual . snd)) ids_written
+               , ids_in_instance <- groupBy ((==) `on` (getIdQual . snd)) sorted_ids
+               , let inst_name = getIdQualString $ snd (head ids_in_instance)
+               , let sbid = lookupInstance state_child_map top_mod_id inst_name
+               , let i = snd (head ids_in_instance)
+               , let d = lookupDom (clk, i)
+               , isJust d
+               ]
+        clk_list = [ (fromJust m, M.fromList (map (\i -> (i, d)) ids))
+                   | (m, xs) <- M.toList $ M.unionsWith (++) maps
+                   , isJust m
+                   , (d, ids) <- xs
+                   ]
+    in M.fromListWith M.union clk_list
+
 -- Create many .cxx and .h files from the entire list of SimCCBlocks
 -- and SimCCScheds.  The blocks are grouped by module, the schedules
 -- cut across all modules.
@@ -59,45 +119,9 @@ simBlocksToC :: Bool -> Flags -> TimeInfo -> SBId ->
 simBlocksToC noVcd flags time top_block def_clk def_rst
              sb_map ff_map reused mod_blocks scheds
              clk_groups gate_info writeFileC = do
-    let sub_id_set = S.fromList [ i | sb <- M.elems sb_map, (i, _, _) <- sb_state sb ]
-        top_mod_id = find (\k -> not (isPrimBlock k) && not (S.member k sub_id_set)) (M.keys sb_map)
-        -- Pre-index clock groups by oscillator expression -> (instance FString -> ClockDomain)
-        clk_dom_maps =
-            [ (aclock_osc (grp_canonical g),
-               M.fromListWith (\_ old -> old) [ (getIdQual i2, d) | (i2, d) <- grp_instances g ])
-            | g <- clk_groups
-            ]
-        lookupDom (c,i) =
-            let q1  = getIdQualString i
-                q1' = mkFString $ if q1 == "top" then "" else drop 4 q1
-            in do (_, domMap) <- find (\(osc, _) -> osc == c) clk_dom_maps
-                  M.lookup q1' domMap
-        state_child_map =
-            M.map (\sb -> M.fromList [ (getIdString x, i') | (i', x, _) <- sb_state sb ]) sb_map
+    let sb_meta_map = M.map stripBlockForMeta sb_map
         reused_set = S.fromList reused
-        maps = [ M.singleton sbid [(fromJust d, ordNub (mapSnd unQualId ids_in_instance))]
-               | (SimCCSched clk _ fn _) <- scheds
-               -- all Ids written in this schedule function
-               , let ids_written = concatMap defs_written (sf_body fn)
-               -- sorted and grouped based on their instance qualifier
-               , let sorted_ids = sortBy (compare `on` (getIdQual . snd)) ids_written
-               , ids_in_instance <- groupBy ((==) `on` (getIdQual . snd)) sorted_ids
-               -- find the Id of the module block for this instance
-               , let inst_name = getIdQualString $ snd (head ids_in_instance)
-               , let sbid = lookupInstance state_child_map top_mod_id inst_name
-               -- lookup the clock domain for this clock in this instance
-               , let i = snd (head ids_in_instance)
-               , let d = lookupDom (clk,i)
-               , isJust d
-               ]
-        -- put the maps together into a single map pairing:
-        -- module Id with a map from signal Id to its clock
-        clk_list = [ (fromJust m, M.fromList (map (\i->(i,d)) ids))
-                   | (m, xs) <- M.toList $ M.unionsWith (++) maps
-                   , isJust m
-                   , (d, ids) <- xs
-                   ]
-        clk_map = M.fromListWith (M.union) clk_list
+        clk_map = computeClkMap noVcd sb_meta_map scheds clk_groups
         wdef_mod_map =
             M.fromList
             [ (sb_id sb, S.fromList wide_defs) |
@@ -108,14 +132,14 @@ simBlocksToC noVcd flags time top_block def_clk def_rst
         wdef_inst_map =
             M.fromList
             [ (inst, wide_defs) |
-                  (inst, mod) <- mkInstanceMap sb_map top_block,
+                  (inst, mod) <- mkInstanceMap sb_meta_map top_block,
                   let wide_defs = M.findWithDefault S.empty mod wdef_mod_map,
                   not (S.null wide_defs) ]
         (clk_prop_map, covered_clk_insts) =
-            computeHierarchicalSetClk sb_map top_block clk_groups
+            computeHierarchicalSetClk sb_meta_map top_block clk_groups
 
-    let cvtModBlock = convertModuleBlock noVcd flags sb_map ff_map clk_map wdef_mod_map clk_prop_map reused_set top_block writeFileC
-        cvtSched = convertSchedules noVcd flags time top_block def_clk def_rst sb_map ff_map
+    let cvtModBlock = convertModuleBlock noVcd flags sb_meta_map ff_map clk_map wdef_mod_map clk_prop_map reused_set top_block writeFileC
+        cvtSched = convertSchedules noVcd flags time top_block def_clk def_rst sb_meta_map ff_map
                                     wdef_inst_map covered_clk_insts scheds clk_groups gate_info writeFileC
         sbWeight sb = length (get_rule_fns sb) + length (get_method_fns sb) +
                       length (sb_publicDefs sb) + length (sb_privateDefs sb) +
@@ -133,6 +157,66 @@ simBlocksToC noVcd flags time top_block def_clk def_rst
           return $ concatMap snd mod_results ++ schedule_names
       _ -> return []
 
+-- Fused streaming pipeline: runs SimCOpt (moveDefsOntoStack + removeUnusedLocals)
+-- and SimBlocksToC (C++ emission + file write) per module in a single parallel pass
+-- so each module's SimCCBlock AST is immediately eligible for GC after writing its .h/.cxx.
+simCOptAndBlocksToC :: Bool -> Flags -> TimeInfo -> SBId ->
+                       (Maybe String) -> (Maybe String) ->
+                       InstModMap -> ForeignFuncMap ->
+                       [String] -> [SimCCBlock] -> [SimCCSched] ->
+                       [SimCCClockGroup] -> SimCCGateInfo ->
+                       (String -> BB.Builder -> IO String) -> IO [String]
+simCOptAndBlocksToC noVcd flags time top_block def_clk def_rst
+                    instmodmap ff_map reused mod_blocks scheds
+                    clk_groups gate_info writeFileC = do
+    let sb_meta_map = M.fromList $
+            [ (sb_id sb, stripBlockForMeta sb) | sb <- mod_blocks ] ++
+            [ (sb_id sb, sb) | sb <- primBlocks ]
+        reused_set = S.fromList reused
+        -- Wide defs (> 64 bits) are never moved onto the stack by SimCOpt, and any
+        -- deleted unused wide defs are by definition never referenced.
+        wdef_mod_map =
+            M.fromList
+            [ (sb_id sb, S.fromList wide_defs)
+            | sb <- mod_blocks
+            , let defs = sb_publicDefs sb ++ sb_privateDefs sb
+            , let ports = [ (t, vName_to_id vn) | (t, _, vn) <- sb_methodPorts sb ]
+            , let wide_defs = map snd $ filter isWideDef (defs ++ ports)
+            , not (null wide_defs)
+            ]
+        wdef_inst_map =
+            M.fromList
+            [ (inst, wide_defs)
+            | (inst, mod) <- mkInstanceMap sb_meta_map top_block
+            , let wide_defs = M.findWithDefault S.empty mod wdef_mod_map
+            , not (S.null wide_defs)
+            ]
+        (clk_prop_map, covered_clk_insts) =
+            computeHierarchicalSetClk sb_meta_map top_block clk_groups
+        optEnv = prepareSimCOpt noVcd flags instmodmap mod_blocks scheds
+        clk_map = computeClkMap noVcd sb_meta_map scheds clk_groups
+
+        sbWeight sb = length (get_rule_fns sb) + length (get_method_fns sb) +
+                      length (sb_publicDefs sb) + length (sb_privateDefs sb) +
+                      length (sb_state sb)
+        indexedBlocks = zip [(0 :: Int)..] mod_blocks
+        sortedBlocks = sortBy (flip compare `on` (sbWeight . snd)) indexedBlocks
+
+        processOne (idx, sb) = do
+            let (sb_opt, smoves) = optSimCCBlock optEnv sb
+            ns <- convertModuleBlock noVcd flags sb_meta_map ff_map clk_map
+                                     wdef_mod_map clk_prop_map reused_set top_block writeFileC sb_opt
+            return (idx, ns, smoves)
+
+    mod_results <- parMapIO processOne sortedBlocks
+    let ordered = sortBy (compare `on` (\(i, _, _) -> i)) mod_results
+        all_smoves = concatMap (\(_, _, sm) -> sm) ordered
+        scheds_opt = optSimCCScheds optEnv all_smoves scheds
+    schedule_names <- convertSchedules noVcd flags time top_block def_clk def_rst
+                                       sb_meta_map ff_map wdef_inst_map covered_clk_insts
+                                       scheds_opt clk_groups gate_info writeFileC
+    return $ concatMap (\(_, ns, _) -> ns) ordered ++ schedule_names
+
 lookupInstance :: M.Map SBId (M.Map String SBId) -> Maybe SBId -> String -> Maybe SBId
 lookupInstance _ Nothing _ = Nothing
 lookupInstance child_map (Just top_id) s =
@@ -149,19 +233,22 @@ lookupInstance child_map (Just top_id) s =
             Nothing   -> Nothing
 
 -- Given a top block Id, it makes a list of pairs of (inst,mod)
--- qualified with "top"
+-- qualified with "top" for non-primitive modules (primitives never have wide defs).
 mkInstanceMap :: SBMap -> SBId -> [(String, SBId)]
 mkInstanceMap sb_map i =
-  let addInstQual i "" = i
-      addInstQual i s  = i ++ "." ++ s
+  let addInstQual p "" = p
+      addInstQual p s  = p ++ "." ++ s
       mkMap :: SBId -> [(String, SBId)]
-      mkMap i =
-          case (M.lookup i sb_map) of
-              Nothing -> [("",i)]
-              Just sb ->
-                  let mkSubs (mod, inst, _) =
-                          mapFst (addInstQual (getIdString inst)) (mkMap mod)
-                  in  [("",i)] ++ concatMap mkSubs (sb_state sb)
+      mkMap sbid
+        | isPrimBlock sbid = []
+        | otherwise =
+            case (M.lookup sbid sb_map) of
+                Nothing -> []
+                Just sb ->
+                    let mkSubs (mod_id, inst, _)
+                          | isPrimBlock mod_id = []
+                          | otherwise = mapFst (addInstQual (getIdString inst)) (mkMap mod_id)
+                    in  [("", sbid)] ++ concatMap mkSubs (sb_state sb)
   in  mapFst (addInstQual "top") (mkMap i)
 
 -- Compute sound hierarchical set_clk_<dom> propagation across the module tree.
@@ -174,15 +261,18 @@ computeHierarchicalSetClk :: SBMap -> SBId -> [SimCCClockGroup]
                           -> ( M.Map SBId (M.Map ClockDomain [(AId, ClockDomain)])
                              , S.Set (String, ClockDomain) )
 computeHierarchicalSetClk sb_map top_id clk_groups =
-  let -- Map instance path ("" for top, "a.b" for top.a.b) -> SBId
-      collectInsts prefix sbid =
-        case M.lookup sbid sb_map of
-          Nothing -> []
-          Just sb ->
-            let subs = [ (if null prefix then s else prefix ++ "." ++ s, csbid)
-                       | (csbid, cid, _) <- sb_state sb
-                       , let s = getIdString cid ]
-            in (prefix, sbid) : concatMap (uncurry collectInsts) subs
+  let -- Map non-primitive instance path ("" for top, "a.b" for top.a.b) -> SBId
+      collectInsts prefix sbid
+        | isPrimBlock sbid = []
+        | otherwise =
+            case M.lookup sbid sb_map of
+              Nothing -> []
+              Just sb ->
+                let subs = [ (if null prefix then s else prefix ++ "." ++ s, csbid)
+                           | (csbid, cid, _) <- sb_state sb
+                           , not (isPrimBlock csbid)
+                           , let s = getIdString cid ]
+                in (prefix, sbid) : concatMap (uncurry collectInsts) subs
       allInstPairs = collectInsts "" top_id
       modInstsMap = M.fromListWith (++) [ (sbid, [path]) | (path, sbid) <- allInstPairs ]
 
