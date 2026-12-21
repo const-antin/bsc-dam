@@ -3,11 +3,12 @@ module SimBlocksToC ( simBlocksToC
                     , mkSchedName
                     ) where
 
+import Data.Bits(shiftR, (.&.))
 import Data.List(find, genericLength, sortBy, groupBy)
 import Data.List.Split(wordsBy)
 import Data.Maybe(catMaybes, isJust, fromJust)
 import Data.Function(on)
-import Control.Monad.State(runState)
+import Control.Monad.State.Strict(runState)
 import System.Time -- XXX: in old-time package
 import qualified Data.ByteString.Builder as BB
 import qualified Data.Map as M
@@ -69,6 +70,9 @@ simBlocksToC flags time top_block def_clk def_rst
                 q1' = mkFString $ if q1 == "top" then "" else drop 4 q1
             in do (_, domMap) <- find (\(osc, _) -> osc == c) clk_dom_maps
                   M.lookup q1' domMap
+        state_child_map =
+            M.map (\sb -> M.fromList [ (getIdString x, i') | (i', x, _) <- sb_state sb ]) sb_map
+        reused_set = S.fromList reused
         maps = [ M.singleton sbid [(fromJust d, ordNub (mapSnd unQualId ids_in_instance))]
                | (SimCCSched clk _ fn _) <- scheds
                -- all Ids written in this schedule function
@@ -78,7 +82,7 @@ simBlocksToC flags time top_block def_clk def_rst
                , ids_in_instance <- groupBy ((==) `on` (getIdQual . snd)) sorted_ids
                -- find the Id of the module block for this instance
                , let inst_name = getIdQualString $ snd (head ids_in_instance)
-               , let sbid = lookupInstance sb_map top_mod_id inst_name
+               , let sbid = lookupInstance state_child_map top_mod_id inst_name
                -- lookup the clock domain for this clock in this instance
                , let i = snd (head ids_in_instance)
                , let d = lookupDom (clk,i)
@@ -94,7 +98,7 @@ simBlocksToC flags time top_block def_clk def_rst
         clk_map = M.fromListWith (M.union) clk_list
         wdef_mod_map =
             M.fromList
-            [ (sb_id sb, wide_defs) |
+            [ (sb_id sb, S.fromList wide_defs) |
                   sb <- mod_blocks,
                   let defs = sb_publicDefs sb ++ sb_privateDefs sb,
                   let ports = [ (t,vName_to_id vn) | (t,_,vn) <- sb_methodPorts sb ],
@@ -103,32 +107,41 @@ simBlocksToC flags time top_block def_clk def_rst
             M.fromList
             [ (inst, wide_defs) |
                   (inst, mod) <- mkInstanceMap sb_map top_block,
-                  let wide_defs = M.findWithDefault [] mod wdef_mod_map ]
+                  let wide_defs = M.findWithDefault S.empty mod wdef_mod_map,
+                  not (S.null wide_defs) ]
 
-    let cvtModBlock = convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused top_block writeFileC
+    let cvtModBlock = convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused_set top_block writeFileC
         cvtSched = convertSchedules flags time top_block def_clk def_rst sb_map ff_map
                                     wdef_inst_map scheds clk_groups gate_info writeFileC
-        -- Schedule model_<top>.cxx first so the largest file starts immediately in parallel
-        tasks = cvtSched : map cvtModBlock mod_blocks
-    results <- parMapIO id tasks
-    case results of
-      (schedule_names : module_name_lists) ->
-          return $ concat module_name_lists ++ schedule_names
-      [] -> return []
+        sbWeight sb = length (get_rule_fns sb) + length (get_method_fns sb) +
+                      length (sb_publicDefs sb) + length (sb_privateDefs sb) +
+                      length (sb_state sb)
+        -- Schedule model_<top>.cxx and the largest modules FIRST to eliminate parallel tail stragglers,
+        -- then restore the exact original deterministic return order.
+        indexedBlocks = zip [(0 :: Int)..] mod_blocks
+        sortedBlocks = sortBy (flip compare `on` (sbWeight . snd)) indexedBlocks
+        tasks = ((-1 :: Int), cvtSched)
+              : [ (idx, cvtModBlock sb) | (idx, sb) <- sortedBlocks ]
+    results <- parMapIO (\(idx, act) -> do ns <- act; return (idx, ns)) tasks
+    let ordered = sortBy (compare `on` fst) results
+    case ordered of
+      ((-1, schedule_names) : mod_results) ->
+          return $ concatMap snd mod_results ++ schedule_names
+      _ -> return []
 
-lookupInstance :: SBMap -> Maybe SBId -> String -> Maybe SBId
+lookupInstance :: M.Map SBId (M.Map String SBId) -> Maybe SBId -> String -> Maybe SBId
 lookupInstance _ Nothing _ = Nothing
-lookupInstance sb_map (Just top_id) s =
+lookupInstance child_map (Just top_id) s =
   let path = wordsBy (=='.') s
   in case path of
        ("top":rest) -> helper rest top_id
        otherwise    -> Nothing
   where helper []     i = Just i
         helper (p:ps) i =
-          case M.lookup i sb_map of
-            (Just sb) -> case find (\(_,x,_) -> getIdString x == p) (sb_state sb) of
-                           (Just (i',_,_)) -> helper ps i'
-                           Nothing         -> Nothing
+          case M.lookup i child_map of
+            Just cmap -> case M.lookup p cmap of
+                           Just i' -> helper ps i'
+                           Nothing -> Nothing
             Nothing   -> Nothing
 
 -- Given a top block Id, it makes a list of pairs of (inst,mod)
@@ -190,14 +203,14 @@ schedCallsForeignFn sched = fnCallsForeignFn (sched_fn sched)
 -- Convert the block for a module into .cxx and .h files
 convertModuleBlock :: Flags -> SBMap -> ForeignFuncMap ->
                        M.Map SBId (M.Map (Bool,AId) ClockDomain) ->
-                       M.Map SBId [AId] -> [String] -> SBId ->
+                       M.Map SBId (S.Set AId) -> S.Set String -> SBId ->
                        (String -> BB.Builder -> IO String)-> SimCCBlock ->
                        IO [String]
-convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused top_blk writeFileC sb = do
+convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused_set top_blk writeFileC sb = do
     let name = sb_name sb
         dom_map = M.findWithDefault M.empty (sb_id sb) clk_map
-        wide_defs = M.findWithDefault [] (sb_id sb) wdef_mod_map
-        wdef_inst_map = M.fromList [("", wide_defs)]
+        wide_defs = M.findWithDefault S.empty (sb_id sb) wdef_mod_map
+        wdef_inst_map = if S.null wide_defs then M.empty else M.singleton "" wide_defs
         uses_foreign_fn = blockCallsForeignFn sb
         is_top = (sb_id sb) == top_blk
 
@@ -209,12 +222,12 @@ convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused top_blk write
 
         -- method definitions (for the CXX file)
         (method_defs, state) =
-            runState (simCCBlockToClassDefinition sb_map dom_map sb)
+            runState (simCCBlockToClassDefinition sb_map wdef_mod_map dom_map sb)
                      (initialState ff_map wdef_inst_map (unSpecTo flags))
-        lit_defs = mkLiteralDecls (ordNub (literals state))
+        lit_defs = mkLiteralDecls (literals state)
         str_defs = mkStringDecls (M.toList (str_map state))
         class_defs = lit_defs ++ str_defs ++ method_defs
-    if (name `elem` reused)
+    if (S.member name reused_set)
     then return [] -- don't generate any files for reused blocks
     else mkCxxAndH flags sb_map name uses_foreign_fn is_top
                    ( include_ids
@@ -226,7 +239,7 @@ convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused top_blk write
 -- Convert the schedule and reset functions into .cxx and .h files
 convertSchedules :: Flags -> TimeInfo -> SBId ->
                     (Maybe String) -> (Maybe String) ->
-                    SBMap -> ForeignFuncMap -> M.Map String [AId] ->
+                    SBMap -> ForeignFuncMap -> M.Map String (S.Set AId) ->
                     [SimCCSched] -> [SimCCClockGroup] -> SimCCGateInfo ->
                     (String -> BB.Builder -> IO String) -> IO [String]
 convertSchedules flags creation_time top_id def_clk def_rst sb_map ff_map
@@ -315,7 +328,7 @@ convertSchedules flags creation_time top_id def_clk def_rst sb_map ff_map
                     concat sch_fn_lists
 
         -- wide literals used in the methods
-        meth_lits = mkLiteralDecls (ordNub (literals state))
+        meth_lits = mkLiteralDecls (literals state)
 
         str_lits = mkStringDecls (M.toList (str_map state))
 
@@ -575,8 +588,7 @@ mkLiteralDecls lits = [comment "Literal declarations" (blankLines 0)]
   where mkLitDecl (sz,val) =
            let name = mkLiteralName sz val
                arr_name = name ++ "_arr";
-               arr_words = [ mkUInt32 ((val `div` (2^n))
-                                            `mod` (2^(32::Integer)))
+               arr_words = [ mkUInt32 ((val `shiftR` fromInteger n) .&. 0xFFFFFFFF)
                            | n <- [0,32..(sz-1)] ]
                initializer = mkInitBraces arr_words
                arr_decl = constant . array . unsigned . int $

@@ -66,11 +66,11 @@ import Eval
 import ErrorUtil(internalError)
 
 import Data.Maybe
-import Data.List(partition, intersperse, intercalate, nub, sortBy)
+import Data.List(partition, intersperse, intercalate, sortBy, foldl')
 import Data.List.Split(wordsBy)
 import Numeric(showHex)
 import Control.Monad(when)
-import Control.Monad.State(State, gets, modify)
+import Control.Monad.State.Strict(State, gets, modify')
 import Data.Char(toLower)
 import qualified Data.Map as Map
 
@@ -494,17 +494,16 @@ mkGateAssign :: String -> String -> Int -> Either Bool AId -> CCFragment
 mkGateAssign top inst num gate_src =
     let
         srcToCExpr (Right portId) =
-            -- XXX the arrow syntax requires a string
-            (var top) `cArrow` (ppString (aPortIdToC portId))
+            let (qs, v) = adjustInstQuals portId
+                path = intercalate "." (qs ++ [pfxPort ++ v])
+            in (var top) `cArrow` path
         srcToCExpr (Left True) = var "CONST_gate_true"
         srcToCExpr (Left False) = var "CONST_gate_false"
 
-        -- XXX the arrow syntax requires a string
         meth = if (inst == "")
                then "clk_gate"
-               else let -- aInstIdToC will accept an Id with no base
-                        instId = setIdQualString (mk_homeless_id "") inst
-                    in  ppString $ cDot (aInstIdToC instId) "clk_gate"
+               else let qs = map (pfxInst ++) (wordsBy (=='.') inst)
+                    in intercalate "." (qs ++ ["clk_gate"])
         gate_arr = (var top) `cArrow` meth
 
         gate_elem = cIndex gate_arr (mkUInt32 (toInteger num))
@@ -538,9 +537,12 @@ primBlocks =
                               [] [] [] [] [] [] [] [] [] [] [] [] [] [] [] []
   in zipWith mkMod [1..] mods
 
+primBlockIdSet :: S.Set SBId
+primBlockIdSet = S.fromList (map sb_id primBlocks)
+
 -- Test if a block is one of the primitive blocks
 isPrimBlock :: SBId -> Bool
-isPrimBlock id = any (\sb -> (sb_id sb) == id) primBlocks
+isPrimBlock id = S.member id primBlockIdSet
 
 
 -- ========================================
@@ -563,29 +565,30 @@ isPrimBlock id = any (\sb -> (sb_id sb) == id) primBlocks
 --      be released after the function returns.
 -- It also keeps the map from foreign function names to
 -- ForeignFunctions, which is read but not written.
-data ConvState = CS { literals :: [(ASize,Integer)]
-                    , str_literal_count :: Integer
-                    , str_map :: M.Map String Integer
-                    , copied_args :: Bool
+data ConvState = CS { literals :: ![(ASize,Integer)]
+                    , lit_set :: !(S.Set (ASize,Integer))
+                    , str_literal_count :: !Integer
+                    , str_map :: !(M.Map String Integer)
+                    , copied_args :: !Bool
                     , function_map :: ForeignFuncMap
                     -- wide data declared in block scopes (looked up by scope)
-                    , blk_wdata :: WideDefMap
+                    , blk_wdata :: !WideDefMap
                     -- wide data declared in the current func's scope
-                    , func_wdata :: [AId]
+                    , func_wdata :: !(S.Set AId)
                     -- arguments, when converting inside a function
-                    , func_args :: [AId]
+                    , func_args :: !(S.Set AId)
                     -- unique ids for gate expressions
-                    , gate_map :: M.Map AExpr Int
+                    , gate_map :: !(M.Map AExpr Int)
                     -- choice for don't-care values ("0", "1", or "A")
                     , undet_type :: String
                     }
   deriving (Eq,Show);
 
-type WideDefMap = M.Map String [AId]
+type WideDefMap = M.Map String (S.Set AId)
 
 initialState :: ForeignFuncMap -> WideDefMap -> String -> ConvState
 initialState ff_map wdef_map undet_type =
-    CS [] 1 M.empty False ff_map wdef_map [] [] M.empty undet_type
+    CS [] S.empty 1 M.empty False ff_map wdef_map S.empty S.empty M.empty undet_type
 
 type ExprConv  = State ConvState CCExpr
 type ExprsConv = State ConvState [CCExpr]
@@ -593,23 +596,26 @@ type StmtConv  = State ConvState CCFragment
 type StmtsConv = State ConvState [CCFragment]
 
 setHasCopiedArg :: State ConvState ()
-setHasCopiedArg = modify (\s -> s { copied_args = True })
+setHasCopiedArg = modify' (\s -> s { copied_args = True })
 
 clearHasCopiedArg :: State ConvState ()
-clearHasCopiedArg = modify (\s -> s { copied_args = False })
+clearHasCopiedArg = modify' (\s -> s { copied_args = False })
 
 addLit :: (ASize,Integer) -> State ConvState ()
-addLit (w,n) = do lits <- gets literals
-                  modify (\s -> s { literals = ((w,n):lits) })
+addLit lit = do
+    lset <- gets lit_set
+    when (not (S.member lit lset)) $
+      modify' (\s -> s { literals = lit : literals s
+                       , lit_set = S.insert lit lset })
 
 addStringLit :: String -> State ConvState ()
 addStringLit s = do sm <- gets str_map
                     case M.lookup s sm of
-                      (Just n)  -> return ()
+                      (Just _)  -> return ()
                       (Nothing) -> do n <- gets str_literal_count
                                       let sm' = M.insert s n sm
-                                      modify (\s -> s { str_literal_count = n+1
-                                                      , str_map = sm' })
+                                      modify' (\st -> st { str_literal_count = n+1
+                                                         , str_map = sm' })
 
 getStringLiteralName :: String -> State ConvState String
 getStringLiteralName s =
@@ -619,25 +625,26 @@ getStringLiteralName s =
          Nothing  -> internalError $ "unknown string literal: " ++ s
 
 setFuncWData :: [AId] -> State ConvState ()
-setFuncWData wids = modify (\s -> s {func_wdata = wids})
+setFuncWData wids = modify' (\s -> s {func_wdata = S.fromList wids})
 
 setFuncArgs :: [AId] -> State ConvState ()
-setFuncArgs args = modify (\s -> s {func_args = args})
+setFuncArgs args = modify' (\s -> s {func_args = S.fromList args})
 
 setGateMap :: [AExpr] -> State ConvState ()
 setGateMap gs = let gmap = M.fromList (zip gs [0..])
-                in  modify (\s -> s {gate_map = gmap})
+                in  modify' (\s -> s {gate_map = gmap})
 
 getWDataTest :: State ConvState (AId -> Bool)
 getWDataTest = do
    bwdata <- gets blk_wdata
    fwdata <- gets func_wdata
-   let f i = if (i `elem` fwdata)
+   let f i = if (S.member i fwdata)
              then True
              else let qual = getIdQualString i
                       base = unQualId i
-                      wdefs = M.findWithDefault [] qual bwdata
-                  in  base `elem` wdefs
+                  in case M.lookup qual bwdata of
+                       Nothing    -> False
+                       Just wdefs -> S.member base wdefs
    return f
 
 isWideDef :: (AType, AId) -> Bool
@@ -1091,7 +1098,7 @@ aExprToCExpr _ (ASParam _ id) = do return $ aParamIdToC id
 aExprToCExpr _ e@(ASPort  _ id) =
     do args <- gets func_args
        gmap <- gets gate_map
-       return $ if (id `elem` args)
+       return $ if (S.member id args)
                 then aArgIdToC id
                 else case (M.lookup e gmap) of
                        Just num -> aGateIdToC num
@@ -1189,14 +1196,14 @@ simFnStmtToCStmt (SFSAssign isPort aid
          -- to be OK because the expressions should be constant
          -- First, eliminate the arms that have the same value as the default.
          (_, arms') = partition ((== def) . snd) arms
-         -- Then combine all the explicit indices.
+         -- Then combine all the explicit indices in O(K log K), preserving first-occurrence order.
          arms_combined =
-           let combineFn [] = []
-               combineFn ((n, e) : nes) =
-                 let (common_nes, nes') = partition ((== e) . snd) nes
-                     common_ns = map fst common_nes
-                 in (n:common_ns, e) : combineFn nes'
-           in  combineFn arms'
+           let step (orderRev, grpMap) (n, e) =
+                 case M.lookup e grpMap of
+                   Just ns -> (orderRev, M.insert e (n:ns) grpMap)
+                   Nothing -> (e : orderRev, M.insert e [n] grpMap)
+               (orderRev, grpMap) = foldl' step ([], M.empty) arms'
+           in [ (reverse (grpMap M.! e), e) | e <- reverse orderRev ]
          armToCCFragment (ns, e) = do
            -- sort the indices, so that it's consistent and looks nice
            let ns' = sortBy cmpASInt ns
@@ -1763,28 +1770,25 @@ symOrd (str1,sym1) (str2,sym2) =
                       GT -> GT
               GT -> GT
 
-simCCBlockToClassDefinition :: SBMap -> M.Map (Bool,AId) ClockDomain ->
+simCCBlockToClassDefinition :: SBMap -> M.Map SBId (S.Set AId) ->
+                               M.Map (Bool,AId) ClockDomain ->
                                SimCCBlock -> StmtsConv
-simCCBlockToClassDefinition sb_map sch_map sb =
+simCCBlockToClassDefinition sb_map wdef_mod_map sch_map sb =
   do let has_mod_segs = any (\(mcd, _) -> isNothing mcd) (sb_rules sb)
-         wideDefsOf b =
-             let defs = sb_publicDefs b ++ sb_privateDefs b
-                 ports = [ (t, vName_to_id vn) | (t, _, vn) <- sb_methodPorts b ]
-             in map snd $ filter isWideDef (defs ++ ports)
          collectDescWDefs prefix cur_sb =
              concat [ let inst_s = getIdString inst_id
                           full_p = if null prefix then inst_s else prefix ++ "." ++ inst_s
                       in case M.lookup child_sbid sb_map of
                            Just child_sb | not (isPrimBlock child_sbid) ->
-                             let wds = wideDefsOf child_sb
-                                 here = if null wds then [] else [(full_p, wds)]
+                             let wds = M.findWithDefault S.empty child_sbid wdef_mod_map
+                                 here = if S.null wds then [] else [(full_p, wds)]
                              in here ++ collectDescWDefs full_p child_sb
                            _ -> []
                     | (child_sbid, inst_id, _) <- sb_state cur_sb
                     ]
      when has_mod_segs $ do
        let desc_wmap = M.fromList (collectDescWDefs "" sb)
-       modify (\s -> s { blk_wdata = M.union (blk_wdata s) desc_wmap })
+       modify' (\s -> s { blk_wdata = M.union (blk_wdata s) desc_wmap })
      let scope = Just (pfxMod ++ (sb_name sb))
          state_defs = map (addSBArgs sb_map) (sb_state sb)
          task_id_set = S.fromList (sb_taskDefs sb)
@@ -1886,12 +1890,19 @@ simCCBlockToClassDefinition sb_map sch_map sb =
                                                , mkStr ""
                                                , var "inst_name"
                                                ]
-     let hasState sb =
-           let (prims,subs) = partition isPrimBlock
-                                        [ sbid | (sbid,_,_) <- sb_state sb ]
-           in (not (null prims)) || (any hasState (map (lookupSB sb_map) subs))
+     let hasState = go S.empty [sb]
+           where
+             go _ [] = False
+             go visited (cur:rest)
+               | S.member (sb_id cur) visited = go visited rest
+               | otherwise =
+                   let (prims, subs) = partition isPrimBlock [ sbid | (sbid,_,_) <- sb_state cur ]
+                   in if not (null prims)
+                      then True
+                      else go (S.insert (sb_id cur) visited)
+                              (map (lookupSB sb_map) subs ++ rest)
      let state_dump_body =
-           if (not (hasState sb))
+           if (not hasState)
            then block []
            else block ([label] ++
                        [ mkSubCall inst
@@ -1904,14 +1915,14 @@ simCCBlockToClassDefinition sb_map sch_map sb =
      -- --------------------
      -- VCD dumping routines
 
-     let ids_by_clock = [ (fromJust clk, nub rl_ids)
+     let rl_map = M.fromList
+                        [ (i, fromJust clk)
                         | (clk, rls) <- sb_rules sb
                         , isJust clk
-                        , let rules = map snd rls
-                        , let rl_ids = concatMap defs_written
-                                                 (concatMap sf_body rules)
+                        , (_, rl_fn) <- rls
+                        , stmt <- sf_body rl_fn
+                        , i <- defs_written stmt
                         ]
-         rl_map = M.fromList [ (i,d) | (d,is) <- ids_by_clock, i <- is ]
          mc_map = M.fromList [ (i,c)
                              | (c, mths) <- sb_methods sb
                              , i <- map fst mths
@@ -1927,14 +1938,14 @@ simCCBlockToClassDefinition sb_map sch_map sb =
                 | (i,f) <- concatMap snd ms1
                 ]
          methods' = ms1' ++ ms2
-         ids_by_clock' = [ (fromJust clk, nub mth_ids)
-                         | (clk, mths) <- methods'
-                         , (isJust clk) && (fromJust clk /= noClockDomain)
-                         , let ms = map snd mths
-                         , let mth_ids = concatMap defs_written
-                                                   (concatMap sf_body ms)
-                         ]
-         meth_map = M.fromList [ (i,d) | (d,is) <- ids_by_clock', i <- is ]
+         meth_map = M.fromList
+                          [ (i, fromJust clk)
+                          | (clk, mths) <- methods'
+                          , (isJust clk) && (fromJust clk /= noClockDomain)
+                          , (_, m_fn) <- mths
+                          , stmt <- sf_body m_fn
+                          , i <- defs_written stmt
+                          ]
          clk_map = M.unions [ rl_map, meth_map, sch_map ]
          prims = sortBy cmpIdByName
                         (catMaybes [ if isPrimBlock sub
