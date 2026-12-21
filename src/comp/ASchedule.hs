@@ -21,6 +21,9 @@ import Data.List
 import Data.Maybe
 import Data.IORef(IORef, newIORef, readIORef, writeIORef)
 import Data.Word(Word64)
+import Data.Bits(setBit, testBit, unsafeShiftR, (.&.))
+import Data.Array.Unboxed(UArray, (!))
+import Data.Array.ST(newArray, readArray, writeArray, runSTUArray)
 import GHC.Clock(getMonotonicTimeNSec)
 import System.Environment(lookupEnv)
 import System.IO(hPutStrLn, stderr)
@@ -58,7 +61,7 @@ import Id(Id, emptyId, getIdString, getIdBaseString, getIdPosition,
           isRdyId, addToBase, mk_homeless_id, mkIdWillFire, addSuffix)
 import Position
 import Flags(Flags(..))
-import VModInfo(vSched, vFields, VSchedInfo, VMethodConflictInfo, VFieldInfo(..))
+import VModInfo(VModInfo, vName, vSched, vFields, VSchedInfo, VMethodConflictInfo, VFieldInfo(..))
 import SchedInfo(SchedInfo(..), MethodConflictInfo(..))
 import IOUtil(progArgs)
 import FileNameUtil
@@ -156,11 +159,58 @@ pp = pretty 78 78
 -- Conflict set and graph data structures
 --
 
--- SET of non-conflicting methods
-newtype NoConflictSet = NoConflictSet (S.Set (MethodId, MethodId))
+-- Compact per-module-type O(1) bit-matrix for non-conflicting method pairs.
+-- Shared across ALL instances of the same VModInfo (e.g. 64 identical tiles
+-- build the bit-matrix ONCE instead of unpacking millions of (MethodId, MethodId)
+-- tuples into giant Data.Set trees).
+data ModNC = ModNC
+    { mncMethIdx :: !(M.Map AId Int)
+    , mncBits    :: !(UArray Int Word64)
+    , mncStride  :: !Int
+    , mncExtra   :: !(S.Set (AId, AId))
+    }
+
+emptyModNC :: ModNC
+emptyModNC = ModNC M.empty (runSTUArray (newArray (0, 0) 0)) 0 S.empty
+
+memberModNC :: AId -> AId -> ModNC -> Bool
+memberModNC m1 m2 mnc =
+    case (M.lookup m1 (mncMethIdx mnc), M.lookup m2 (mncMethIdx mnc)) of
+      (Just r, Just c) ->
+        let bitIdx  = r * mncStride mnc + c
+            wordIdx = bitIdx `unsafeShiftR` 6
+            bitOff  = bitIdx .&. 63
+        in testBit (mncBits mnc ! wordIdx) bitOff
+      _ -> (m1, m2) `S.member` mncExtra mnc
+
+-- SET of non-conflicting methods (indexed by instance Id -> shared ModNC)
+newtype NoConflictSet = NoConflictSet (M.Map AId ModNC)
+
+memberNC :: (MethodId, MethodId) -> NoConflictSet -> Bool
+memberNC (MethodId i1 m1, MethodId i2 m2) (NoConflictSet instMap)
+  | i1 /= i2  = False
+  | otherwise =
+      case M.lookup i1 instMap of
+        Nothing  -> False
+        Just mnc -> memberModNC m1 m2 mnc
+
+lookupInstNC :: AId -> NoConflictSet -> ModNC
+lookupInstNC inst (NoConflictSet instMap) = M.findWithDefault emptyModNC inst instMap
+
+noConflictToList :: NoConflictSet -> [(MethodId, MethodId)]
+noConflictToList (NoConflictSet instMap) =
+    [ (MethodId inst m1, MethodId inst m2)
+    | (inst, mnc) <- M.toList instMap
+    , let revMeth = M.toList (mncMethIdx mnc)
+    , (m1, m2) <- [ (a, b)
+                  | (a, _) <- revMeth
+                  , (b, _) <- revMeth
+                  , memberModNC a b mnc
+                  ] ++ S.toList (mncExtra mnc)
+    ]
 
 instance PPrint NoConflictSet where
-    pPrint d p (NoConflictSet s) = pPrint d p (S.toList s)
+    pPrint d p s = pPrint d p (noConflictToList s)
 
 -- --------------------
 
@@ -933,11 +983,9 @@ aSchedule_step1 errh flags prefix pps amod = do
       -- Also consider conflicting methods available infinitely many times
       -- because the schedule resolves that resource conflict
   let resMax' = tr "let resMax'" $ M.fromList
-          [(r,n') | let (NoConflictSet pc) = ncSetPC,
-                    let (NoConflictSet cf) = ncSetCF,
-                    (r,n) <- resMax,
+          [(r,n') | (r,n) <- resMax,
                     -- 0 means all to one port
-                    let n' = if ((r,r) `S.member` pc || (r,r) `S.member` cf)
+                    let n' = if (memberNC (r,r) ncSetPC || memberNC (r,r) ncSetCF)
                              then n
                              else 0]
 
@@ -2761,35 +2809,72 @@ extractMethodArgEdges scConflictMap0 ds ifs =
 -- Disjoint testing
 --
 
--- retrieve conflict information from ATS
+-- retrieve conflict information from ATS using per-module-type shared bit-matrices
 getStateInfo :: [AVInst] ->
                 (NoConflictSet, NoConflictSet, NoConflictSet, [(MethodId,Integer)])
-getStateInfo ss = (NoConflictSet $ S.unions cfss,
-                   NoConflictSet $ S.unions pcss,
-                   NoConflictSet $ S.unions scss,
+getStateInfo ss = (NoConflictSet cfMap,
+                   NoConflictSet pcMap,
+                   NoConflictSet scMap,
                    rss)
-    where cfss = [cfs  | (cfs, _, _, _) <- sinfos]
-          pcss = [sbs  | (_, sbs, _, _) <- sinfos]
-          scss = [sbrs | (_, _,sbrs, _) <- sinfos]
-          rss  = sort $ concat [r  | (_, _, _, r)  <- sinfos]
-          sinfos = map getSI ss
-          getSI (AVInst { avi_vname = id, avi_vmi = modInfo }) =
-              (cfs, sbs, sbrs, [(MethodId id mid, use) | (mid,use) <- rs])
-              where mci = methodConflictInfo (vSched modInfo)
-                    cfs = S.fromList $ concat
-                          [[(m1, m2), (m2, m1)]
-                           | (mn1, mn2) <- sCF mci,
-                           let m1 = MethodId id mn1, let m2 = MethodId id mn2]
+    where
+      buildModNCs :: VModInfo -> (ModNC, ModNC, ModNC)
+      buildModNCs modInfo =
+          let mci = methodConflictInfo (vSched modInfo)
+              methList = [ m | Method { vf_name = m } <- vFields modInfo ]
+              stride = length methList
+              methIdx = M.fromList (zip methList [(0 :: Int)..])
+              nWords = max 1 ((stride * stride + 63) `div` 64)
+              -- Collect any pair whose method wasn't in vFields (rare/defensive fallback)
+              collectExtra sym ps =
+                  S.fromList $ concat
+                    [ if sym then [(m1, m2), (m2, m1)] else [(m1, m2)]
+                    | (m1, m2) <- ps
+                    , M.notMember m1 methIdx || M.notMember m2 methIdx
+                    ]
+              cfPairs = sCF mci
+              sbPairs = sSB mci
+              sbrPairs = sSBR mci
+              buildBitArr symPairs dirPairs =
+                  runSTUArray $ do
+                    arr <- newArray (0, nWords - 1) (0 :: Word64)
+                    let setBitAt r c = do
+                          let b = r * stride + c
+                              w = b `unsafeShiftR` 6
+                          v <- readArray arr w
+                          writeArray arr w (setBit v (b .&. 63))
+                    mapM_ (\(m1, m2) ->
+                            case (M.lookup m1 methIdx, M.lookup m2 methIdx) of
+                              (Just r, Just c) -> setBitAt r c >> setBitAt c r
+                              _ -> return ()) symPairs
+                    mapM_ (\(m1, m2) ->
+                            case (M.lookup m1 methIdx, M.lookup m2 methIdx) of
+                              (Just r, Just c) -> setBitAt r c
+                              _ -> return ()) dirPairs
+                    return arr
+              cfExtra = collectExtra True cfPairs
+              pcExtra = S.union cfExtra (collectExtra False sbPairs)
+              scExtra = S.union pcExtra (collectExtra False sbrPairs)
+              cfMnc = ModNC methIdx (buildBitArr cfPairs []) stride cfExtra
+              pcMnc = ModNC methIdx (buildBitArr cfPairs sbPairs) stride pcExtra
+              scMnc = ModNC methIdx (buildBitArr cfPairs (sbPairs ++ sbrPairs)) stride scExtra
+          in (cfMnc, pcMnc, scMnc)
 
-                    sbs = cfs `S.union`
-                              S.fromList [(MethodId id m1, MethodId id m2)
-                                            | (m1, m2) <- sSB mci]
-
-                    sbrs = sbs `S.union`
-                              S.fromList [(MethodId id m1, MethodId id m2)
-                                            | (m1, m2) <- sSBR mci]
-
-                    rs = sort [(m, n) | Method { vf_name = m, vf_mult = n } <- vFields modInfo]
+      -- Build ModNC triples ONCE per unique (vName, numFields) module type!
+      modKey modInfo = (vName modInfo, length (vFields modInfo))
+      modNCMap = M.fromList
+          [ (modKey modInfo, buildModNCs modInfo)
+          | AVInst { avi_vmi = modInfo } <- ss
+          ]
+      (cfMap, pcMap, scMap) =
+          foldl' (\(cm, pm, sm) (AVInst { avi_vname = inst, avi_vmi = modInfo }) ->
+                    let (cfM, pcM, scM) = modNCMap M.! modKey modInfo
+                    in (M.insert inst cfM cm, M.insert inst pcM pm, M.insert inst scM sm))
+                 (M.empty, M.empty, M.empty)
+                 ss
+      rss = sort [ (MethodId inst m, n)
+                 | AVInst { avi_vname = inst, avi_vmi = modInfo } <- ss
+                 , Method { vf_name = m, vf_mult = n } <- vFields modInfo
+                 ]
 
 -- ========================================================================
 -- vSchedInfo
@@ -3921,13 +4006,13 @@ doQueries errh flags rule_names relationDB =
 --   RuleUsesMap      :: M.Map RuleId RuleUses
 
 filterConflictMap :: NoConflictSet -> ConflictMap -> ConflictMap
-filterConflictMap (NoConflictSet ncSet) prevMap =
+filterConflictMap ncSet prevMap =
     G.fromList
       [ (r1, [ (r2, cs')
              | (r2, cList) <- ns
              , let cs' = [ CUse filtered
                          | CUse pairs <- cList
-                         , let filtered = filter (\p -> not (p `S.member` ncSet)) pairs
+                         , let filtered = filter (\p -> not (memberNC p ncSet)) pairs
                          , not (null filtered)
                          ]
              , not (null cs')
@@ -3939,7 +4024,7 @@ mkConflictMap :: Flags -> DisjointTestState ->
                  RuleMethodUseMap -> NoConflictSet -> RuleDisjointTest ->
                  Maybe ConflictMap ->
                  SM (ConflictMap, S.Set (ARuleId, ARuleId), DisjointTestState)
-mkConflictMap flags dtstate rule_meth_map ncset@(NoConflictSet ncSet) ignore_conflicts mPrevMap =
+mkConflictMap flags dtstate rule_meth_map ncset ignore_conflicts mPrevMap =
     let
         -- Method-level inverted index: (obj, meth) -> rules calling non-RDY meth on obj.
         -- Only built when mPrevMap is Nothing. This avoids pairing rules that only call
@@ -3970,11 +4055,11 @@ mkConflictMap flags dtstate rule_meth_map ncset@(NoConflictSet ncSet) ignore_con
                 M.foldlWithKey'
                   (\acc obj methMap ->
                      let methList = M.toList methMap
+                         mnc = lookupInstNC obj ncset
                      in  foldl' (\acc' (m1, _) ->
-                                   let id1 = MethodId obj m1
-                                       rs = concat [ rs2
+                                   let rs = concat [ rs2
                                                    | (m2, rs2) <- methList
-                                                   , not ((id1, MethodId obj m2) `S.member` ncSet)
+                                                   , not (memberModNC m1 m2 mnc)
                                                    ]
                                    in  if null rs
                                        then acc'
@@ -4081,16 +4166,15 @@ type MethodIdMap = M.Map AId [(AId, AExpr)]
 -- XXX with elsewhere (AState.hs)?
 conflicts :: NoConflictSet -> MethodIdMap ->  MethodIdMap ->
              [((MethodId, AExpr), (MethodId, AExpr))]
-conflicts (NoConflictSet ncset) us1 us2 =
+conflicts ncset us1 us2 =
     -- traces ( "conflicts: " ++ ppReadable us ++ ppReadable us' ) $
-    [ ((id1,c1), (id2,c2))
+    [ ((MethodId obj m1, c1), (MethodId obj m2, c2))
       | (obj, methset1) <- M.toList us1,
         (Just methset2) <- [M.lookup obj us2],
+        let mnc = lookupInstNC obj ncset,
         (m1,c1) <- methset1, not (isRdyId m1),
         (m2,c2) <- methset2, not (isRdyId m2),
-        let id1 = MethodId obj m1,
-        let id2 = MethodId obj m2,
-        not $ (id1,id2) `S.member` ncset ]
+        not (memberModNC m1 m2 mnc) ]
 
 
 -- ----------
@@ -4316,7 +4400,7 @@ type RuleMethodUseMap = M.Map ARuleId (AExpr, M.Map AId [(AId, AExpr)])
 makeRuleMethodUseMaps :: NoConflictSet -> RuleUsesMap ->
                          (RuleMethodUseMap,
                           RulePCConflictUseMap)
-makeRuleMethodUseMaps (NoConflictSet setPC) ruleUseMap =
+makeRuleMethodUseMaps setPC ruleUseMap =
     let
         full_use_map :: M.Map ARuleId (AExpr, M.Map Id (M.Map Id [UniqueUse]))
         full_use_map = rumToMethodUseMap ruleUseMap
@@ -4345,13 +4429,13 @@ makeRuleMethodUseMaps (NoConflictSet setPC) ruleUseMap =
               -- more than once and conflict with themselves
               singleMethodConfls :: MethodUsesList
               singleMethodConfls =
-                  [ (m, uses)
+                  [ (MethodId objId methId, uses)
                       | -- find all methods that are used at least twice
                         (objId, mus) <- M.toList usemap,
-                        p@(methId, uses@(_:_:_)) <- M.toList mus,
-                        let m = MethodId objId methId,
+                        let mnc = lookupInstNC objId setPC,
+                        (methId, uses@(_:_:_)) <- M.toList mus,
                         -- ... that are not PC with itself
-                        not ((m,m) `S.member` setPC)
+                        not (memberModNC methId methId mnc)
                   ]
 
               -- map from instance Id to a list of used method pairs
@@ -4359,17 +4443,16 @@ makeRuleMethodUseMaps (NoConflictSet setPC) ruleUseMap =
               pairMethodConfls :: PCConflictPairsMap
               pairMethodConfls =
                   let makePairConfls instId uses =
-                          [ p |
-                              -- find all pairs of used methods
-                              -- (known to be on the same instance)
-                              p@((methId1,uses1), (methId2,uses2))
-                                  <- uniquePairs (M.toList uses),
-                              -- that conflict with each other
-                              let m1 = MethodId instId methId1,
-                              let m2 = MethodId instId methId2,
-                              not ((m1,m2) `S.member` setPC),
-                              not ((m2,m1) `S.member` setPC)
-                          ]
+                          let mnc = lookupInstNC instId setPC
+                          in [ p |
+                               -- find all pairs of used methods
+                               -- (known to be on the same instance)
+                               p@((methId1,_), (methId2,_))
+                                   <- uniquePairs (M.toList uses),
+                               -- that conflict with each other
+                               not (memberModNC methId1 methId2 mnc),
+                               not (memberModNC methId2 methId1 mnc)
+                             ]
                   in  M.mapWithKey makePairConfls usemap
           in
               (rp, singleMethodConfls, pairMethodConfls)
