@@ -2620,6 +2620,13 @@ updHeap tag (p, HeapData ref) e = do
 
 -- Type normalization function used in evaluation.
 -- Fully traverse and reduce all type function applications where possible.
+-- Zero-allocation check for whether an ITAp spine is headed by a type function.
+{-# INLINE isTIatfHead #-}
+isTIatfHead :: IType -> Bool
+isTIatfHead (ITAp f _)             = isTIatfHead f
+isTIatfHead (ITCon _ _ (TIatf {})) = True
+isTIatfHead _                      = False
+
 fullTypeNormalizer :: Flags -> SymTab -> IATFCache -> IType -> Changed IType
 fullTypeNormalizer _ _ _ (ITCon _ _ _) = Unchanged
 fullTypeNormalizer _ _ _ (ITNum _)     = Unchanged
@@ -2628,7 +2635,8 @@ fullTypeNormalizer _ _ _ (ITVar _)     = Unchanged
 fullTypeNormalizer flags symt cache (ITForAll i k t) = changed1 (ITForAll i k) t'
   where t' = fullTypeNormalizer flags symt cache t
 fullTypeNormalizer flags symt cache t@(ITAp _ _)
-    | (f@(ITCon atfId _ (TIatf { atf_param_idxs = pIdxs })), as) <- splitITAp t
+    | isTIatfHead t
+    , (f@(ITCon atfId _ (TIatf { atf_param_idxs = pIdxs })), as) <- splitITAp t
     , length as == length pIdxs  -- Only attempt to reduce type functions that are fully applied.
     , as' <- map (changedOrId $ fullTypeNormalizer flags symt cache) as
     , all canNorm as'
@@ -2656,15 +2664,20 @@ fullTypeNormalizer flags symt cache (ITAp f a) = changed2 normITAp f a f' a'
   where f' = fullTypeNormalizer flags symt cache f
         a' = fullTypeNormalizer flags symt cache a
 
+{-# INLINE getTypeNormalizerC #-}
 getTypeNormalizerC :: G (IType -> Changed IType)
 getTypeNormalizerC = do
-  flags <- getFlags
-  symt <- getSymTab
-  cache <- getATFCache
-  return $ fullTypeNormalizer flags symt cache
+  s <- get
+  let r = ro s
+  return $ fullTypeNormalizer (flags r) (symtab r) (atfCache s)
 
+{-# INLINE getTypeNormalizer #-}
 getTypeNormalizer :: G (IType -> IType)
-getTypeNormalizer = fmap changedOrId getTypeNormalizerC
+getTypeNormalizer = do
+  s <- get
+  let r = ro s
+      !fn = fullTypeNormalizer (flags r) (symtab r) (atfCache s)
+  return $ changedOrId fn
 
 -- We assume the function type was normalized so it only needs
 -- additional normalization if there are type arguments
@@ -2713,11 +2726,6 @@ getFlags = do s <- get
 getErrHandle :: G ErrorHandle
 getErrHandle = do s <- get
                   return (errHandle (ro s))
-
-{-# INLINE getATFCache #-}
-getATFCache :: G IATFCache
-getATFCache = do s <- get
-                 return (atfCache s)
 
 mergeATFCache :: IATFCache -> G ()
 mergeATFCache new_entries =
