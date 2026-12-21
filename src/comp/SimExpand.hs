@@ -2,9 +2,13 @@
 module SimExpand ( simExpand, simExpandSched, simCheckPackage ) where
 
 import Data.Maybe (isNothing, isJust, catMaybes, mapMaybe, maybeToList)
-import Data.List (partition, union, nub, sort, sortBy, delete, foldl')
-import Control.Monad (when, guard, msum {-, mapM_ -})
+import Data.List (partition, nub, sort, sortBy, delete, foldl')
+import Control.Monad (when, guard, msum, foldM {-, mapM_ -})
+import Control.Monad.Except (runExceptT)
+import Control.Exception (evaluate)
+import Data.Time.Clock (getCurrentTime, diffUTCTime)
 import Debug.Trace
+import ParUtil (enableParCapabilities, parMapIO, parMapNF)
 import qualified Data.Map as M
 import qualified Data.Set as S
 import qualified Data.IntSet as IS
@@ -28,7 +32,7 @@ import VModInfo
 import Wires(WireProps(..), ClockDomain)
 import Pragma(PProp(..), isAlwaysEn, isEnWhenRdy, RulePragma(..))
 import ASyntax
-import ASyntaxUtil(aSubst, findAExprs, exprFold)
+import ASyntaxUtil(aSubst, findAExprs, exprFold, getForeignCallNames)
 import AScheduleInfo
 import AUses(MethodId(..))
 import Params(isConstAExpr)
@@ -36,8 +40,9 @@ import SimPackage
 import SimPrimitiveModules(getPrimDomainInfo, checkBluesimPrimitives)
 import SimCCBlock(SimCCBlock(..), primBlocks)
 import SchedInfo (methodConflictInfo, sSB)
-import ABin (ABin(..), ABinModInfo(..))
-import ABinUtil(HierMap, getABIHierarchy, assertNoSchedErr)
+import ABin (ABin(..), ABinModInfo(..), ABinForeignFuncInfo(..))
+import ForeignFunctions(ForeignFunction(..))
+import ABinUtil(HierMap, getABIHierarchy, assertNoSchedErr, readAndCheckABinPath)
 import SimDomainInfo
 
 import SCC (tsort)
@@ -64,11 +69,22 @@ simExpand errh flags topname fabis = do
     -- get the names of the primitives
     -- (to put in the list of mods we don't need .ba for)
     let prim_names = map sb_name primBlocks
+        prim_set   = S.fromList prim_names
+
+    t_start <- getCurrentTime
+    enableParCapabilities
+    fabis' <- preloadABIHierarchy errh (verbose flags) (ifcPath flags) prim_set topname fabis
+    t_pre <- getCurrentTime
+    when useModularDebug $
+        traceM ("[MODULAR-TIME] preloadABIHierarchy (" ++ show (length fabis') ++ " .ba): " ++ show (diffUTCTime t_pre t_start))
 
     (topmodId, hiermap, instmap, ffuncmap, filemap, _, emodinfos_used_by_name)
         <- convExceptTToIO errh $
            getABIHierarchy errh (verbose flags) (ifcPath flags) (Just Bluesim)
-                           prim_names topname fabis
+                           prim_names topname fabis'
+    t_hier <- getCurrentTime
+    when useModularDebug $
+        traceM ("[MODULAR-TIME] getABIHierarchy: " ++ show (diffUTCTime t_hier t_pre))
 
     modinfos_used_by_name <- convExceptTToIO errh $
                              assertNoSchedErr emodinfos_used_by_name
@@ -90,8 +106,17 @@ simExpand errh flags topname fabis = do
      else when ((not (null top_args)) || (not (null top_params))) $
                bsError errh [(noPosition, EBSimTopLevelArgOrParam False (top_args ++ top_params))]
 
-    simpkgs <- mapM (simExpandABin errh flags) (map snd modinfos_used_by_name)
+    t0 <- getCurrentTime
+    let expandStrict x = do
+            p <- simExpandABin errh flags x
+            _ <- evaluate (M.size (sp_local_defs p) + M.size (sp_method_order_map p) +
+                           M.size (sp_state_instances p) + length (sp_gate_map p))
+            return p
+    simpkgs <- parMapIO expandStrict (map snd modinfos_used_by_name)
     let pkg_map = M.fromList (map (\p -> (sp_name p,p)) simpkgs)
+    t1 <- getCurrentTime
+    when useModularDebug $
+        traceM ("[MODULAR-TIME] simExpandABin: " ++ show (diffUTCTime t1 t0))
 
     -- record default clock and reset for top module
     let def_clk = msum $ [ lookup idDefaultClock xs
@@ -123,6 +148,65 @@ simExpand errh flags topname fabis = do
                        , ssys_mod_segments = mod_segs
                        , ssys_mod_ticks    = mod_ticks
                        }
+
+-- Parallel BFS pre-loader for .ba files before getABIHierarchy.
+-- Loads each wave of newly discovered submodule .ba files concurrently across
+-- worker threads so BinData.decode runs in parallel across cores.
+preloadABIHierarchy :: ErrorHandle -> Bool -> [String] -> S.Set String ->
+                       String -> [(String, ABin)] -> IO [(String, ABin)]
+preloadABIHierarchy errh be_verbose ifc_path prim_set topname init_fabis = do
+    let abinModName (ABinMod abi _)         = getIdString (apkg_name (abmi_apkg abi))
+        abinModName (ABinForeignFunc ffi _) = getIdString (ff_name (abffi_foreign_func ffi))
+        abinModName (ABinModSchedErr _ _)   = ""
+        init_names = S.fromList [ abinModName abi | (_, abi) <- init_fabis ]
+        noInlineNames (ANoInlineFunCall _ _ (ANoInlineFun m _ _ _) _) = [m]
+        noInlineNames _ = []
+        extractChildren (ABinMod abi _) =
+            let apkg = abmi_apkg abi
+                submods = [ getVNameString (vName (avi_vmi avi))
+                          | avi <- apkg_state_instances apkg ]
+                ffuncs = getForeignCallNames apkg
+                noinlines = concatMap (findAExprs noInlineNames . adef_expr) (apkg_local_defs apkg)
+            in submods ++ ffuncs ++ noinlines
+        extractChildren _ = []
+        forceABin ab@(ABinMod abi _) =
+            let apkg = abmi_apkg abi
+                asi = abmi_aschedinfo abi
+                (RuleRelationDB _ rrm) = asi_rule_relation_db asi
+            in (length (apkg_local_defs apkg) +
+                length (apkg_rules apkg) +
+                length (apkg_interface apkg) +
+                length (apkg_state_instances apkg) +
+                length (asi_sched_graph asi) +
+                M.size rrm) `seq` ab
+        forceABin ab = ab
+        loadOne mod_name = do
+            res <- runExceptT (readAndCheckABinPath errh be_verbose ifc_path (Just Bluesim) mod_name)
+            case res of
+              Right (Just (fn, ab)) -> do
+                let !ab' = forceABin ab
+                _ <- evaluate ab'
+                return (Just (fn, ab'))
+              _ -> return Nothing
+        bfs _ acc [] = return (reverse acc)
+        bfs seen acc frontier = do
+            let toLoad = stableOrdNub [ m | m <- frontier
+                                          , m `S.notMember` seen
+                                          , m `S.notMember` prim_set ]
+            if null toLoad
+              then return (reverse acc)
+              else do
+                loaded <- fmap catMaybes (parMapIO loadOne toLoad)
+                let seen' = foldl' (flip S.insert) seen toLoad
+                    nextFrontier = concatMap (extractChildren . snd) loaded
+                    acc' = reverse loaded ++ acc
+                bfs seen' acc' nextFrontier
+        startFrontier =
+            if topname `S.member` init_names
+            then concatMap (extractChildren . snd) init_fabis
+            else [topname]
+    loaded <- bfs init_names [] startFrontier
+    return (init_fabis ++ loaded)
 
 -- ===============
 
@@ -742,14 +826,22 @@ mergeSchedules use_modular abis hiermap instmap topmod = do
 
     -- ----------
 
+    t0 <- getCurrentTime
     let abi_map = M.fromList abis
         prim_set = S.fromList (map sb_name primBlocks)
         has_any_ffunc = any (hasFFuncArbitraryChoice . snd) abis
         pu_map = mkParentUseModMap abis
-        (smap, mod_segs, mod_ticks) =
-            combineSchedInfos use_modular topmod abi_map prim_set has_any_ffunc
-                              hiermap instmap pu_map topmod (M.empty, M.empty, M.empty)
-        combschedinfo = case (M.lookup topmod smap) of
+    _ <- evaluate (M.size pu_map)
+    t1 <- getCurrentTime
+    when useModularDebug $
+        traceM ("[MODULAR-TIME] mkParentUseModMap: " ++ show (diffUTCTime t1 t0))
+    (smap, mod_segs, mod_ticks) <-
+        combineSchedInfosPar use_modular topmod abi_map prim_set has_any_ffunc
+                             hiermap pu_map
+    t2 <- getCurrentTime
+    when useModularDebug $
+        traceM ("[MODULAR-TIME] combineSchedInfosPar: " ++ show (diffUTCTime t2 t1))
+    let combschedinfo = case (M.lookup topmod smap) of
                             Just (x, _) -> x
                             Nothing -> internalError "combschedinfo"
 
@@ -1304,94 +1396,106 @@ summarizeModuleCSI modName abi csi =
        then dbg "SKIP gated-clocks" Nothing
        else trySummarize 0 S.empty
 
--- (from which we'll just take the CSI associated with the top
--- module type, but the others are in the map for merging along
--- the way).
-combineSchedInfos :: Bool -> String ->
-                     M.Map String ABinModInfo -> S.Set String -> Bool ->
-                     HierMap -> InstModMap -> ParentUseModMap ->
-                     String -> (CSICacheMap, ModSegMap, ModTickMap) ->
-                     (CSICacheMap, ModSegMap, ModTickMap)
-combineSchedInfos use_modular topmod abi_map prim_set has_any_ffunc hiermap instmap pu_map curmod (smap, segmap, tickmap) =
-    let
-        -- the map for this module
-        use_map = findParentUseMap pu_map curmod
-
+-- Level-by-level bottom-up parallel schedule combination across the module hierarchy DAG.
+-- Modules at the same DAG height have disjoint subtrees (all their children have strictly
+-- lower height and are already in smap), so they can be combined and summarized in parallel.
+combineOneModule :: Bool -> String ->
+                    M.Map String ABinModInfo -> S.Set String -> Bool ->
+                    HierMap -> ParentUseModMap -> CSICacheMap ->
+                    String ->
+                    (String, (CombSchedInfo, ChildSchedCache), Maybe [SimModSegment], Maybe [SimModTick])
+combineOneModule use_modular topmod abi_map prim_set has_any_ffunc hiermap pu_map smap curmod =
+    let use_map = findParentUseMap pu_map curmod
         curmod_abi = getABIMap curmod abi_map
-
-        -- this returns the Id map separately
-        -- (no need for it to be stored an accumulated in the CSI;
-        --  it's like the parent use map)
         (dom_id_map, curmod_csi) = makeCSIForModule has_any_ffunc curmod_abi
-
-        -- Only curmod's own schedule nodes can ever appear in curmod's use_map.
         curmod_own_nodes = S.fromList (M.keys (csi_sched_map curmod_csi))
-
-        -- map from inst name as String to its AVInst
         avi_map =
             let curmod_avis = apkg_state_instances (abmi_apkg curmod_abi)
             in  M.fromList $
                     map (\i -> (getIdString (avi_vname i), i)) curmod_avis
-        -- function to lookup an AVInst
         getAVInst s =
             case (M.lookup s avi_map) of
                 Just avi -> avi
                 Nothing -> internalError ("SimExpand.getAVInst: " ++
                                           "cannot find " ++ s)
-
-        finalizeCSI csi0 sm0 sgm0 tm0 =
+        finalizeCSI csi0 =
             if use_modular && curmod /= topmod
             then case summarizeModuleCSI curmod curmod_abi csi0 of
                    Just (sum_csi, segs, ticks) ->
                      let !cache = mkChildSchedCache curmod_abi sum_csi
-                         tm1 = if null ticks then tm0 else M.insert curmod ticks tm0
-                     in (M.insert curmod (sum_csi, cache) sm0, M.insert curmod segs sgm0, tm1)
+                         mt = if null ticks then Nothing else Just ticks
+                     in (curmod, (sum_csi, cache), Just segs, mt)
                    Nothing ->
                      let !cache = mkChildSchedCache curmod_abi csi0
-                     in (M.insert curmod (csi0, cache) sm0, sgm0, tm0)
+                     in (curmod, (csi0, cache), Nothing, Nothing)
             else
               let !cache = mkChildSchedCache curmod_abi csi0
-              in (M.insert curmod (csi0, cache) sm0, sgm0, tm0)
-    in
-        case (M.lookup curmod smap) of
-          Just _ -> (smap, segmap, tickmap)
-          Nothing ->
+              in (curmod, (csi0, cache), Nothing, Nothing)
+        combined_csi =
             case (M.lookup curmod hiermap) of
               Nothing -> internalError ("combineSchedInfos: " ++ curmod)
-              -- the noinline instances don't have schedule info,
-              -- so it's okay to ignore them
-              Just ([],_) -> finalizeCSI curmod_csi smap segmap tickmap
+              Just ([], _) -> curmod_csi
               Just (insts, _) ->
-                let
-                    foldfunc :: (CombSchedInfo, CSICacheMap, ModSegMap, ModTickMap) ->
-                                (String, String) ->
-                                (CombSchedInfo, CSICacheMap, ModSegMap, ModTickMap)
-                    foldfunc (!p_csi, !smap_acc, !segmap_acc, !tickmap_acc) (inst, mod) =
+                let foldfunc !p_csi (inst, mod) =
                       if (mod `S.member` prim_set)
-                      then
-                        let !csi' = combinePrimClocks dom_id_map p_csi
-                                                      inst (getAVInst inst)
-                                                      mod
-                        in (csi', smap_acc, segmap_acc, tickmap_acc)
+                      then combinePrimClocks dom_id_map p_csi inst (getAVInst inst) mod
                       else
                         let s_abi = getABIMap mod abi_map
-                            (smap', segmap', tickmap') =
-                                combineSchedInfos
-                                    use_modular topmod abi_map prim_set has_any_ffunc
-                                    hiermap instmap pu_map mod (smap_acc, segmap_acc, tickmap_acc)
-                            (s_csi, s_cache) = case (M.lookup mod smap') of
+                            (s_csi, s_cache) = case (M.lookup mod smap) of
                                         Just x -> x
-                                        Nothing ->
-                                            internalError ("s_csi: " ++ mod)
-                            !csi' = combineCombSchedInfo use_map curmod_own_nodes dom_id_map
-                                                         curmod_abi p_csi
-                                                         inst (getAVInst inst)
-                                                         s_abi s_csi s_cache
-                        in (csi', smap', segmap', tickmap')
-                    (combined_csi, new_smap, new_segmap, new_tickmap) =
-                        foldl' foldfunc (curmod_csi, smap, segmap, tickmap) (reverse insts)
-                in
-                    finalizeCSI combined_csi new_smap new_segmap new_tickmap
+                                        Nothing -> internalError ("s_csi: " ++ mod)
+                        in combineCombSchedInfo use_map curmod_own_nodes dom_id_map
+                                                curmod_abi p_csi
+                                                inst (getAVInst inst)
+                                                s_abi s_csi s_cache
+                in foldl' foldfunc curmod_csi (reverse insts)
+    in finalizeCSI combined_csi
+
+combineSchedInfosPar :: Bool -> String ->
+                        M.Map String ABinModInfo -> S.Set String -> Bool ->
+                        HierMap -> ParentUseModMap ->
+                        IO (CSICacheMap, ModSegMap, ModTickMap)
+combineSchedInfosPar use_modular topmod abi_map prim_set has_any_ffunc hiermap pu_map = do
+    -- Compute DAG height for every reachable non-primitive module
+    let computeHeights m hm =
+            if M.member m hm
+            then hm
+            else case M.lookup m hiermap of
+                   Nothing -> internalError ("combineSchedInfosPar: " ++ m)
+                   Just (insts, _) ->
+                     let children = [ c | (_, c) <- insts, not (c `S.member` prim_set) ]
+                         hm1 = foldl' (\acc c -> computeHeights c acc) hm children
+                         h = if null children
+                             then (0 :: Int)
+                             else 1 + maximum [ M.findWithDefault 0 c hm1 | c <- children ]
+                     in M.insert m h hm1
+        heightMap = computeHeights topmod M.empty
+        levelsMap = M.fromListWith (++) [ (h, [m]) | (m, h) <- M.toList heightMap ]
+        levels = [ (h, sort ms) | (h, ms) <- M.toAscList levelsMap ]
+        runLevel (!smap, !segmap, !tickmap) (_, mods) = do
+            let evalMod curmod = do
+                    let !res@(_, (csi_f, cache_f), msegs, mticks) =
+                            combineOneModule use_modular topmod abi_map prim_set
+                                             has_any_ffunc hiermap pu_map smap curmod
+                    _ <- evaluate (M.size (csi_sched_map csi_f) +
+                                   M.size (csi_conflicts csi_f) +
+                                   M.size (csi_drdb csi_f) +
+                                   M.size (csc_rev_sched_map cache_f) +
+                                   maybe 0 length msegs +
+                                   maybe 0 length mticks)
+                    return res
+            results <- parMapIO evalMod mods
+            let ins (!sm, !sgm, !tm) (m, val, msegs, mticks) =
+                    let !sm'  = M.insert m val sm
+                        !sgm' = case msegs of
+                                  Just s  -> M.insert m s sgm
+                                  Nothing -> sgm
+                        !tm'  = case mticks of
+                                  Just t  -> M.insert m t tm
+                                  Nothing -> tm
+                    in (sm', sgm', tm')
+            return $! foldl' ins (smap, segmap, tickmap) results
+    foldM runLevel (M.empty, M.empty, M.empty) levels
 
 
 -- Given a module ABI, construct the initial CSI for the module,
@@ -2204,7 +2308,7 @@ findParentUseMap pumod_map mod =
 
 mkParentUseModMap :: [(String, ABinModInfo)] -> ParentUseModMap
 mkParentUseModMap abis =
-    let edges = [ (mod, mkParentUseMap abi) | (mod, abi) <- abis ]
+    let edges = parMapNF (\(mod, abi) -> (mod, mkParentUseMap abi)) abis
     in  M.fromList edges
 
 mkParentUseMap :: ABinModInfo -> ParentUseMap
@@ -2218,7 +2322,7 @@ mkParentUseMap parent_abi =
         ifc_defs = [d | (AIDef { aif_value = d }) <- ifcs] ++
                    [d | (AIActionValue { aif_value = d }) <- ifcs]
         defs = ifc_defs ++ local_defs
-        defUseMap = M.fromList [(d, eDomain defUseMap e) | ADef d _ e _<- defs]
+        defUseMap = M.fromList [(d, eDomain defUseMap e) | ADef d _ e _ <- defs]
 
         use_infos = (concatMap cvtIfc ifcs) ++ (map cvtARule rs)
 
@@ -2252,59 +2356,56 @@ mkParentUseMap parent_abi =
 
 -- Returns the (pred uses, body uses) for a given rule/method useinfo.
 -- A use is a method Id on a particular instance (instId, methId).
-rUses :: M.Map AId [(AId,AId)] -> UseInfo -> ([(AId,AId)], [(AId,AId)])
+rUses :: M.Map AId (S.Set (AId,AId)) -> UseInfo -> ([(AId,AId)], [(AId,AId)])
 rUses m (UseInfo _ pred_reads body_reads body_writes) =
     let
-        body_action_uses = mergeUses $ map (aUses m) body_writes
-        body_read_uses = mergeUses $ map (eDomain m) body_reads
-        pred_read_uses = mergeUses $ map (eDomain m) pred_reads
+        body_action_uses = S.unions $ map (aUses m) body_writes
+        body_read_uses = S.unions $ map (eDomain m) body_reads
+        pred_read_uses = S.unions $ map (eDomain m) pred_reads
     in
-        (pred_read_uses, body_action_uses `union` body_read_uses)
-
-mergeUses :: [[(AId, AId)]] -> [(AId, AId)]
-mergeUses = stableOrdNub . concat
+        (S.toList pred_read_uses, S.toList (S.union body_action_uses body_read_uses))
 
 -- Returns the method uses in an action.
 -- A use is a method Id on a particular instance (instId, methId)
-aUses :: M.Map AId [(AId,AId)] -> AAction -> [(AId,AId)]
-aUses m a@(ACall i mi es) =
-    [(i, unQualId mi)] ++ mergeUses (map (eDomain m) es)
-aUses m a@(AFCall i _ _ es isAssump) =
-    if isAssump then [] else mergeUses $ map (eDomain m) es
-aUses m a@(ATaskAction i _ _ _ es _ _ isAssump) =
-    if isAssump then [] else mergeUses $ map (eDomain m) es
+aUses :: M.Map AId (S.Set (AId,AId)) -> AAction -> S.Set (AId,AId)
+aUses m (ACall i mi es) =
+    S.insert (i, unQualId mi) (S.unions (map (eDomain m) es))
+aUses m (AFCall _ _ _ es isAssump) =
+    if isAssump then S.empty else S.unions $ map (eDomain m) es
+aUses m (ATaskAction _ _ _ _ es _ _ isAssump) =
+    if isAssump then S.empty else S.unions $ map (eDomain m) es
 
 -- Returns the method uses in an expression.
 -- A use is a method Id on a particular instance (instId, methId)
-eDomain :: M.Map AId [(AId,AId)] -> AExpr -> [(AId,AId)]
-eDomain m (APrim _ _ _ es) = mergeUses $ map (eDomain m) es
-eDomain m e@(AMethCall _ i mi es) =
-    mergeUses ([(i, unQualId mi)] : map (eDomain m) es)
+eDomain :: M.Map AId (S.Set (AId,AId)) -> AExpr -> S.Set (AId,AId)
+eDomain m (APrim _ _ _ es) = S.unions $ map (eDomain m) es
+eDomain m (AMethCall _ i mi es) =
+    S.insert (i, unQualId mi) (S.unions (map (eDomain m) es))
 -- don't count the return value uses of actionvalue, only the action part
-eDomain m (AMethValue _ _ _) = []
+eDomain _ (AMethValue _ _ _) = S.empty
 eDomain m (ATupleSel _ e _) = eDomain m e
-eDomain m (ATuple _ es) = mergeUses $ map (eDomain m) es
-eDomain m (ANoInlineFunCall _ _ _ es) = mergeUses $ map (eDomain m) es
-eDomain m (AFunCall _ _ _ _ es) = mergeUses $ map (eDomain m) es
-eDomain _ e@(ASPort _ i) = []
-eDomain _ e@(ASParam _ i) = []
+eDomain m (ATuple _ es) = S.unions $ map (eDomain m) es
+eDomain m (ANoInlineFunCall _ _ _ es) = S.unions $ map (eDomain m) es
+eDomain m (AFunCall _ _ _ _ es) = S.unions $ map (eDomain m) es
+eDomain _ (ASPort _ _) = S.empty
+eDomain _ (ASParam _ _) = S.empty
 eDomain m (ASDef _ d) = M.findWithDefault err d m
     where err = internalError $
                 "SimExpand.eDomain: no definition for " ++ ppReadable d ++
                     ppReadable (M.toList m)
-eDomain _ (ASInt _ _ _) = []
-eDomain _ (ASReal _ _ _) = []
-eDomain _ (ASStr _ _ _) = []
-eDomain _ (ASAny _ _) = []
+eDomain _ (ASInt _ _ _) = S.empty
+eDomain _ (ASReal _ _ _) = S.empty
+eDomain _ (ASStr _ _ _) = S.empty
+eDomain _ (ASAny _ _) = S.empty
 -- the uses are counted on the action side
-eDomain _ (ATaskValue { }) = []
+eDomain _ (ATaskValue { }) = S.empty
 eDomain _ e@(ASClock { }) =
     internalError ("SimExpand.eDomain unexpected clock" ++ ppReadable e)
 eDomain _ e@(ASReset { }) =
     internalError ("SimExpand.eDomain unexpected reset" ++ ppReadable e)
 eDomain _ e@(ASInout { }) =
     internalError ("SimExpand.eDomain unexpected inout" ++ ppReadable e)
-eDomain _ (AMGate { }) = []
+eDomain _ (AMGate { }) = S.empty
 
 -- ---------------
 

@@ -4,7 +4,7 @@ module SpeedyString(SString, toString, fromString, (++), concat, filter) where
 
 import Prelude hiding((++), concat, filter)
 import qualified Prelude((++), filter)
-import IOMutVar(MutableVar, newVar, readVar, writeVar)
+import Data.IORef(IORef, newIORef, readIORef, atomicModifyIORef')
 import System.IO.Unsafe(unsafePerformIO)
 import qualified Data.IntMap.Strict as M
 -- import qualified NotSoSpeedyString
@@ -28,14 +28,25 @@ instance Show SString where
 -- public
 
 toString :: SString -> String
-toString (SString id) = unsafePerformIO $
-                        do m <- readVar strings
-                           return $ M.findWithDefault err id m
+toString (SString id) = unsafePerformIO $ do
+    SSTable _ sm _ <- readIORef ssTable
+    return $ M.findWithDefault err id sm
 
 fromString :: String -> SString
-fromString s = unsafePerformIO $
-               do m <- readVar sstrings
-                  return $ maybe (newSString s) id $ M.lookup (hashStr s) m >>= lookup s
+fromString s = unsafePerformIO $ do
+    let !h = hashStr s
+    SSTable _ _ ssm <- readIORef ssTable
+    case M.lookup h ssm >>= lookup s of
+      Just ss -> return ss
+      Nothing -> atomicModifyIORef' ssTable $ \t@(SSTable nxt sm ssm') ->
+        case M.lookup h ssm' >>= lookup s of
+          Just ss -> (t, ss)
+          Nothing ->
+            let !ss    = SString nxt
+                !nxt'  = nxt + 1
+                !sm'   = M.insert nxt s sm
+                !ssm'' = M.insertWith (Prelude.++) h [(s, ss)] ssm'
+            in (SSTable nxt' sm' ssm'', ss)
 
 (++) :: SString -> SString -> SString
 s ++ s' = fromString $ (toString s) Prelude.++ (toString s')
@@ -48,37 +59,16 @@ filter pred s = fromString $ Prelude.filter pred (toString s)
 
 -- private
 
-newSString :: String -> SString
-newSString s = unsafePerformIO $
-               do id <- freshInt
-                  let ss = SString id
-                  sm <- readVar strings
-                  ssm <- readVar sstrings
-                  let !sm'  = M.insert id s sm
-                      !ssm' = M.insertWith (Prelude.++)
-                                          (hashStr s) [(s,ss)] ssm
-                  writeVar strings sm'
-                  writeVar sstrings ssm'
-                  return ss
-
 err :: a
 err = internalError "SpeedyString: inconsistent representation"
 
---toNotSoSpeedyString :: SString -> NotSoSpeedyString.SString
---toNotSoSpeedyString speedy = NotSoSpeedyString.fromString (toString speedy)
+-- internal representation (single atomic table for thread-safe interning)
 
---fromNotSoSpeedyString :: NotSoSpeedyString.SString -> SString
---fromNotSoSpeedyString not_so_speedy =
---    fromString (NotSoSpeedyString.toString not_so_speedy)
+data SSTable = SSTable !Int !(M.IntMap String) !(M.IntMap [(String, SString)])
 
--- internal representation
-
-strings :: MutableVar (M.IntMap String)
-strings = unsafePerformIO $ newVar (M.empty)
-
-sstrings :: MutableVar (M.IntMap [(String, SString)])
-sstrings = unsafePerformIO $ newVar (M.empty)
-
+{-# NOINLINE ssTable #-}
+ssTable :: IORef SSTable
+ssTable = unsafePerformIO $ newIORef (SSTable 0 M.empty M.empty)
 
 -- string hash function, stolen from FString
 
@@ -86,14 +76,3 @@ hashStr :: String -> Int
 hashStr s = f s 0
         where f "" r = r
               f (c:cs) r = f cs (r*16+r+fromEnum c)
-
-
--- unique id factory
-
-nextInt :: MutableVar Int
-nextInt = unsafePerformIO $ (newVar 0)
-
-freshInt :: IO Int
-freshInt = do fresh <- readVar nextInt
-              writeVar nextInt (fresh + 1)
-              return fresh
