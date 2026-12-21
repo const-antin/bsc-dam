@@ -2,14 +2,13 @@
 {-# LANGUAGE MultiParamTypeClasses, FunctionalDependencies #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE ScopedTypeVariables, BangPatterns #-}
-{-# LANGUAGE PatternSynonyms, OverloadedLists, TypeFamilies #-}
 {-# OPTIONS_GHC -Werror -fwarn-incomplete-patterns #-}
 module BinData ( Byte
                , putBs, putB, putI
                , getN, getB, getI -- , getBytesRead
                , Bin(..)
                , section
-               , encode, decode, decodeWithHash
+               , encode, encodeToHandle, decode, decodeWithHash
                ) where
 
 {- Routines for converting structures to/from byte strings.
@@ -52,22 +51,28 @@ import Prim hiding(PrimArg(..))
 
 import Util(Hash, hashInit, nextHashByte, showHash)
 
-import Data.List(sort, intercalate)
-import Control.Monad(replicateM, liftM, ap)
+import Control.Monad(replicateM, liftM, ap, when)
 import Data.Array.IArray()
 import Data.Array.Unboxed
 import Data.Bits
+import Data.IORef
 import Data.Word
-import GHC.Exts(IsList(..))
+import Foreign.Marshal.Alloc(alloca, allocaBytes)
+import Foreign.Marshal.Utils(copyBytes)
+import Foreign.Ptr(Ptr, castPtr, plusPtr)
+import Foreign.Storable(peek, poke, pokeByteOff)
+import System.IO(Handle, hPutBuf)
+import System.IO.Unsafe(unsafePerformIO)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Unsafe as BSU
 import qualified Data.ByteString.Lazy as B
+import qualified Data.Text as TS
+import qualified Data.Text.Encoding as TES
 import qualified Data.Text.Lazy as T
 import qualified Data.Text.Lazy.Encoding as TE
 import qualified Data.Map as M
+import qualified Data.Map.Strict as MS
 import qualified Data.Set as S
-import Numeric(showHex)
-
-import Debug.Trace
 
 type Byte = Word8
 
@@ -93,110 +98,31 @@ type Byte = Word8
  -}
 
 -- -------------------------------------------------------------
--- Intermediate structure with distinguished shared structures
-
-{- HOW TO ADD A NEW TYPE TO THE SET OF STRUCTURES THAT GET SHARED
-
-   1. Add a constructor for it to the BinElem definition
-      (Don't forget to add it to the Show instance)
-   2. Add a cache for it to the BinCache record along with
-      a set function to update the field of the record
-      (Don't forget to update unknownCache)
-   3. Add a table for it to the BinTable record along with
-      a set function to update the field of the record
-      (Don't forget to update unknownTable)
-   4. Add a Shared instance to provide access to the cache and table
-      added in steps 2 & 3
-   5. In the Bin instance, define toBin and fromBin functions
-      These will typically be simply:
-        toBin a = Out [Constructor a] ()
-        fromBin = readShared
-   6. Add a case to the share function to handle the constructor
-      added in Step 1
--}
-
-data BinElem = B [Byte]
-             -- shared types
-             | S FString
-             | I Id
-             | P Position
-             | T Type
-             -- | ASL AStateLocPathComponent
-             | IT IType
-             -- | AExp AExpr
-             -- accounting markers
-             | Start String
-             | End
-
-instance Show BinElem where
-  show (B bs)    = "[" ++
-                   (intercalate "," [showHex b "" | b <- bs]) ++
-                   "]"
-  show (S s)     = getFString s
-  show (I i)     = show i
-  show (P p)     = show p
-  show (T t)     = show t
-  show (IT t)    = show t
-  -- show (ASL l)   = show l
-  -- show (AExp e)  = show e
-  show (Start s) = "<BEGIN " ++ s ++ ">"
-  show End       = "<END>"
-
--- Simple difference list implementation for O(1) append.
-newtype DList a = DL ([a] -> [a])
-
-instance IsList (DList a) where
-  type Item (DList a) = a
-
-  {-# INLINE toList #-}
-  toList (DL f) = f []
-
-  {-# INLINE fromList #-}
-  fromList = DL . (++)
-
-instance Semigroup (DList a) where
-  {-# INLINE (<>) #-}
-  (DL a) <> (DL b) = DL (a . b)
-
-type BinData = DList BinElem
-
--- -------------------------------------------------------------
 -- Structures used to track shared values during writing and reading
 
-data Known k v = Known Int (M.Map k v)
+data Known k v = Known !Int !(MS.Map k v)
   deriving Show
 
 unknown :: Known k v
-unknown = Known 0 M.empty
+unknown = Known 0 MS.empty
 
 -- Cache of known keys and the index assigned to them
 type Cache k = Known k Int
 
-data BinCache = BinCache { string_cache   :: Cache FString
-                         , id_cache       :: Cache IdKey
-                         , position_cache :: Cache Position
-                         , type_cache     :: Cache TypeKey
-                         , itype_cache    :: Cache ITypeKey
-                         }
+-- Buffered direct writer state for Out monad
+data BinWriter = BinWriter
+  { bwStringCache   :: !(IORef (Cache FString))
+  , bwIdCache       :: !(IORef (Cache IdKey))
+  , bwPositionCache :: !(IORef (Cache Position))
+  , bwTypeCache     :: !(IORef (Cache TypeKey))
+  , bwITypeCache    :: !(IORef (Cache ITypeKey))
+  , bwBuf           :: !(Ptr Word8)
+  , bwPos           :: !(Ptr Int)
+  , bwFlush         :: !(Ptr Word8 -> Int -> IO ())
+  }
 
--- Set functions
-set_string_cache :: BinCache -> Cache FString -> BinCache
-set_string_cache   bc c = bc { string_cache = c }
-
-set_id_cache :: BinCache -> Cache IdKey -> BinCache
-set_id_cache       bc c = bc { id_cache = c }
-
-set_position_cache :: BinCache -> Cache Position -> BinCache
-set_position_cache bc c = bc { position_cache = c }
-
-set_type_cache :: BinCache -> Cache TypeKey -> BinCache
-set_type_cache     bc c = bc { type_cache = c }
-
-set_itype_cache :: BinCache -> Cache ITypeKey -> BinCache
-set_itype_cache    bc c = bc { itype_cache = c }
-
-unknownCache :: BinCache
-unknownCache = BinCache unknown unknown unknown unknown unknown
+bwBufSize :: Int
+bwBufSize = 65536
 
 -- Table of known indexes and the values they map to
 type Table v = Known Int v
@@ -232,7 +158,7 @@ unknownTable = BinTable unknown unknown unknown unknown unknown
 -- We don't use Id as a key since the Eq instance for Id only
 -- compares the strings, but we want to distinguish Ids with
 -- different properties, positions, etc.
-data IdKey = IK FString FString Position [IdProp]
+data IdKey = IK !FString !FString !Position ![IdProp]
   deriving (Eq, Ord, Show)
 
 id_key :: Id -> IdKey
@@ -240,12 +166,12 @@ id_key i = IK (getIdBase i) (getIdQual i) (getIdPosition i) (getIdProps i)
 
 -- We don't use the Type as a key since the Eq instance for some
 -- elements of Type (like TyVar) ignore Kinds in the equaliy test.
-data TypeKey = TKV IdKey Int Kind
-             | TKC IdKey (Maybe Kind) TISort
-             | TKN Integer Position
-             | TKS FString Position
-             | TKA TypeKey TypeKey
-             | TKG Position Int
+data TypeKey = TKV !IdKey !Int !Kind
+             | TKC !IdKey !(Maybe Kind) !TISort
+             | TKN !Integer !Position
+             | TKS !FString !Position
+             | TKA !TypeKey !TypeKey
+             | TKG !Position !Int
   deriving (Eq, Ord, Show)
 
 type_key :: Type -> TypeKey
@@ -259,12 +185,12 @@ type_key (TDefMonad _) = internalError $ "BinData.type_key: TDefMonad"
 
 -- We don't use the IType as a key since the Eq instance for some
 -- variants (like ITForAll) ignore Kinds in the equality test.
-data ITypeKey = ITKF IdKey IKind ITypeKey
-              | ITKA ITypeKey ITypeKey
-              | ITKV IdKey
-              | ITKC IdKey IKind TISort
-              | ITKN Integer
-              | ITKS FString
+data ITypeKey = ITKF !IdKey !IKind !ITypeKey
+              | ITKA !ITypeKey !ITypeKey
+              | ITKV !IdKey
+              | ITKC !IdKey !IKind !TISort
+              | ITKN !Integer
+              | ITKS !FString
   deriving (Eq, Ord, Show)
 
 itype_key :: IType -> ITypeKey
@@ -276,48 +202,99 @@ itype_key (ITNum n)        = ITKN n
 itype_key (ITStr s)        = ITKS s
 
 -- -------------------------------------------------------------
--- The Out monad makes it easy to generate composite BinData
+-- The Out monad streams bytes directly into a 64 KB buffer
 
-data Out a = Out BinData a
-
-out_data :: Out a -> [BinElem]
-out_data (Out bd _) = toList bd
-
-instance Monad Out where
-  return = pure
-  (Out bs x) >>= f = let (Out bs' x') = f x in Out (bs <> bs') x'
+newtype Out a = Out { unOut :: BinWriter -> IO a }
 
 instance Functor Out where
-  fmap = liftM
+  {-# INLINE fmap #-}
+  fmap f (Out g) = Out $ \bw -> fmap f (g bw)
 
 instance Applicative Out where
-  pure x = Out [] x
-  (<*>) = ap
+  {-# INLINE pure #-}
+  pure x = Out $ \_ -> pure x
+  {-# INLINE (<*>) #-}
+  Out f <*> Out x = Out $ \bw -> do
+    fn <- f bw
+    a <- x bw
+    pure (fn a)
+  {-# INLINE (*>) #-}
+  Out a *> Out b = Out $ \bw -> a bw >> b bw
 
--- Insert some bytes into the byte stream
-putBs :: [Byte] -> Out ()
-putBs bs = Out [B bs] ()
+instance Monad Out where
+  {-# INLINE return #-}
+  return = pure
+  {-# INLINE (>>=) #-}
+  Out a >>= f = Out $ \bw -> do
+    x <- a bw
+    unOut (f x) bw
+  {-# INLINE (>>) #-}
+  (>>) = (*>)
 
 -- Insert one byte into the byte stream
+{-# INLINE putB #-}
 putB :: Byte -> Out ()
-putB b = putBs [b]
+putB !b = Out $ \bw -> do
+  let !posPtr = bwPos bw
+  !pos <- peek posPtr
+  pokeByteOff (bwBuf bw) pos b
+  let !pos' = pos + 1
+  if pos' >= bwBufSize
+    then do
+      bwFlush bw (bwBuf bw) pos'
+      poke posPtr 0
+    else poke posPtr pos'
+
+-- Insert some bytes into the byte stream
+{-# INLINE putBs #-}
+putBs :: [Byte] -> Out ()
+putBs = mapM_ putB
+
+-- Insert a strict ByteString directly into the byte buffer
+putByteString :: BS.ByteString -> Out ()
+putByteString bs
+  | BS.null bs = return ()
+  | otherwise = Out $ \bw -> do
+      let !posPtr = bwPos bw
+      !pos <- peek posPtr
+      BSU.unsafeUseAsCStringLen bs $ \(srcPtr, len) ->
+        if pos + len < bwBufSize
+          then do
+            copyBytes (bwBuf bw `plusPtr` pos) (castPtr srcPtr) len
+            poke posPtr (pos + len)
+          else do
+            when (pos > 0) $ do
+              bwFlush bw (bwBuf bw) pos
+              poke posPtr 0
+            if len >= bwBufSize
+              then bwFlush bw (castPtr srcPtr) len
+              else do
+                copyBytes (bwBuf bw) (castPtr srcPtr) len
+                poke posPtr len
 
 -- Insert an Int value (between 0 and 255) into the byte stream
+{-# INLINE putI #-}
 putI :: Int -> Out ()
-putI n = if (n >= 0) && (n < 256)
-         then putB $ toEnum n
-         else internalError $ "BinData.putI value out of range: " ++ (show n)
+putI !n = if (n >= 0) && (n < 256)
+          then putB (fromIntegral n)
+          else internalError $ "BinData.putI value out of range: " ++ (show n)
 
--- Insert accounting marks into the byte stream
-
-beginSection :: String -> Out ()
-beginSection s = Out [Start s] ()
-
-endSection :: Out ()
-endSection = Out [End] ()
-
+{-# INLINE section #-}
 section :: String -> Out () -> Out ()
-section s action = do { beginSection s; action; endSection }
+section _ action = action
+
+{-# INLINE writeShared #-}
+writeShared :: (Ord k, Bin v) => (BinWriter -> IORef (Cache k)) -> k -> v -> Out ()
+writeShared getRef !k x = Out $ \bw -> do
+  let !ref = getRef bw
+  Known !n !m <- readIORef ref
+  case MS.lookup k m of
+    Just !idx -> unOut (putI 1 >> writeBytes idx) bw
+    Nothing -> do
+      let !n' = n + 1
+          !m' = MS.insert k n m
+      writeIORef ref (Known n' m')
+      unOut (putI 0 >> writeBytes x) bw
 
 -- -------------------------------------------------------------
 -- The In monad makes it easy to parse a byte stream
@@ -370,37 +347,12 @@ getBytesRead = In $ \is@(IS _ _ _ n) -> (n,is)
 -- structures in the output byte stream.
 
 class Shared k v | v -> k where
-  -- query if a key is already known (value is used only for its type)
-  knownAs   :: k -> v -> BinCache -> Maybe Int
-  -- add a (key,value) association
-  addKey    :: k -> v -> BinCache -> BinCache
   -- reserve an index for a new value (value is used only for its type)
   newVal    :: In (Int,v)
   -- record a value for its index once it is fully constructed
   recordVal :: Int -> v -> In ()
   -- get the value associated with a given index
   lookupIdx :: Int -> In v
-
--- Templates for instances. These take get/set functions for the
--- particular cache and table fields in a BinCache/BinTable and
--- generate a function appropriate for defining an instance of
--- Shared for the correct key and value type.
-
--- get the right cache, lookup the key and return the result
-mkKnownAs :: (Ord k) =>
-             (BinCache -> (Cache k)) ->
-             (k -> v -> BinCache -> Maybe Int)
-mkKnownAs get k _ bc = let (Known _ m) = get bc
-                       in M.lookup k m
-
--- get the right cache, add an mapping from key to the next index, and
--- put back the updated cache
-mkAddKey :: (Ord k) =>
-            (BinCache -> (Cache k)) ->
-            (BinCache -> (Cache k) -> BinCache) ->
-            (k -> v -> BinCache -> BinCache)
-mkAddKey get set k v bc = let (Known n m) = get bc
-                          in set bc (Known (n+1) (M.insert k n m))
 
 -- get the right table, increment its index count and
 -- put back the updated table while returning the fresh index
@@ -421,7 +373,7 @@ mkRecordVal ::(BinTable -> (Table v)) ->
 mkRecordVal get set idx v =
   In $ \(IS bt bs off h) ->
           let (Known n m) = get bt
-              bt' = v `seq` set bt (Known n (M.insert idx v m))
+              bt' = v `seq` set bt (Known n (MS.insert idx v m))
           in ((), (IS bt' bs off h))
 
 
@@ -431,7 +383,7 @@ mkLookupIdx ::(BinTable -> (Table v)) ->
 mkLookupIdx get idx =
   In $ \is@(IS bt _ _ _) ->
           let (Known _ m) = get bt
-          in case (M.lookup idx m) of
+          in case (MS.lookup idx m) of
                (Just v) -> (v, is)
                Nothing  -> internalError $ "BinData.lookupIdx: invalid index " ++ (show idx)
 
@@ -462,36 +414,26 @@ readShared = do tag <- getI
 -- actual Shared instance definitions
 
 instance Shared FString FString where
-  knownAs   = mkKnownAs string_cache
-  addKey    = mkAddKey string_cache set_string_cache
   newVal    = mkNewVal string_table set_string_table
   recordVal = mkRecordVal string_table set_string_table
   lookupIdx = mkLookupIdx string_table
 
 instance Shared IdKey Id where
-  knownAs   = mkKnownAs id_cache
-  addKey    = mkAddKey id_cache set_id_cache
   newVal    = mkNewVal id_table set_id_table
   recordVal = mkRecordVal id_table set_id_table
   lookupIdx = mkLookupIdx id_table
 
 instance Shared Position Position where
-  knownAs   = mkKnownAs position_cache
-  addKey    = mkAddKey position_cache set_position_cache
   newVal    = mkNewVal position_table set_position_table
   recordVal = mkRecordVal position_table set_position_table
   lookupIdx = mkLookupIdx position_table
 
 instance Shared TypeKey Type where
-  knownAs   = mkKnownAs type_cache
-  addKey    = mkAddKey type_cache set_type_cache
   newVal    = mkNewVal type_table set_type_table
   recordVal = mkRecordVal type_table set_type_table
   lookupIdx = mkLookupIdx type_table
 
 instance Shared ITypeKey IType where
-  knownAs   = mkKnownAs itype_cache
-  addKey    = mkAddKey itype_cache set_itype_cache
   newVal    = mkNewVal itype_table set_itype_table
   recordVal = mkRecordVal itype_table set_itype_table
   lookupIdx = mkLookupIdx itype_table
@@ -534,16 +476,26 @@ instance Bin Double where
   readBytes = do m <- fromBin; n <- fromBin; return (encodeFloat m n)
 
 instance Bin Int where
-  writeBytes i = toBin (toInteger i)
+  {-# INLINE writeBytes #-}
+  writeBytes !i
+    | i == 0 = putB endPos
+    | i > 0 && i < 254 = putB (fromIntegral i) >> putB endPos
+    | i >= 254 && i < 64516 =
+        let (q, r) = quotRem i 254
+        in putB (fromIntegral q) >> putB (fromIntegral r) >> putB endPos
+    | otherwise = writeBytes (toInteger i)
   readBytes = do i <- fromBin
                  return (fromInteger i)
 
 instance Bin Integer where
-  writeBytes i = if i < 0
-                 then putBs (emit (-i) [endNeg])
-                 else putBs (emit   i  [endPos])
+  writeBytes i
+    | i == 0 = putB endPos
+    | i > 0 && i < 254 = putB (fromInteger i) >> putB endPos
+    | i < 0 = putBs (emit (-i) [endNeg])
+    | otherwise = putBs (emit i [endPos])
     where emit 0 bs = bs
-          emit n bs = emit (n `div` baseI) (fromInteger (n `mod` baseI) : bs)
+          emit n bs = let (q, r) = quotRem n baseI
+                      in emit q (fromInteger r : bs)
   readBytes = loop 0
     where loop n = do b <- getB
                       if b == endNeg
@@ -560,9 +512,11 @@ baseI = 254
 
 -- Write a Word32 value as 4 bytes with LSB first
 instance Bin Word32 where
-  writeBytes x = putBs $ [ toEnum (fromEnum ((shiftR x sh) .&. 255))
-                         | sh <- [0,8..31]
-                         ]
+  writeBytes x = do
+    putB (fromIntegral (x .&. 255))
+    putB (fromIntegral ((shiftR x 8) .&. 255))
+    putB (fromIntegral ((shiftR x 16) .&. 255))
+    putB (fromIntegral ((shiftR x 24) .&. 255))
   readBytes  = do bs <- getN 4
                   return $ foldl1 (.|.) [ shiftL (toEnum (fromEnum x)) sh
                                         | (sh,x) <- zip [0,8..31] bs
@@ -574,8 +528,11 @@ instance Bin Word32 where
 -- space-efficient as a length + bytes representation, but
 -- it has better laziness properties.
 instance {-# OVERLAPPABLE #-} (Bin a) => Bin [a] where
-  writeBytes []     = putI 0
-  writeBytes (x:xs) = do { putI 1; toBin x; toBin xs }
+  {-# INLINE writeBytes #-}
+  writeBytes = go
+    where
+      go []     = putB 0
+      go (x:xs) = putB 1 >> toBin x >> go xs
   readBytes = do i <- getI
                  case i of
                    0 -> return []
@@ -652,13 +609,13 @@ instance Bin FString where
   writeBytes = writeBytes . getFString
   readBytes = mkFString <$> readBytes
   -- FStrings are shared
-  toBin s = Out [S s] ()
+  toBin s = writeShared bwStringCache s s
   fromBin = readShared
 
 instance {-# OVERLAPPABLE #-} Bin String where
-    writeBytes fs = do let bs = TE.encodeUtf8 $ T.pack fs
-                       toBin $ toInteger $ B.length bs
-                       putBs $ B.unpack bs
+    writeBytes fs = do let bs = TES.encodeUtf8 $ TS.pack fs
+                       writeBytes (BS.length bs)
+                       putByteString bs
     readBytes     = do len <- fromBin
                        bs <- getN len
                        return (T.unpack $ TE.decodeUtf8 $ B.pack bs)
@@ -677,7 +634,7 @@ instance Bin Position where
         return (mkPositionFull fs l c is_stdlib)
 
     -- Positions are shared
-    toBin p = Out [P p] ()
+    toBin p = writeShared bwPositionCache p p
     fromBin = readShared
 
 instance Bin Id where
@@ -694,7 +651,7 @@ instance Bin Id where
                    return (setIdProps (mkQId pos mfs fs) props)
 
     -- Ids are shared
-    toBin i = Out [I i] ()
+    toBin i = writeShared bwIdCache (id_key i) i
     fromBin = readShared
 
 instance Bin IdProp where
@@ -1293,7 +1250,7 @@ instance Bin Type where
              n -> internalError $ "BinData.Bin(Type).readBytes: " ++ show n
 
     -- Type is shared
-    toBin t = Out [T t] ()
+    toBin t = writeShared bwTypeCache (type_key t) t
     fromBin = readShared
 
 instance Bin TyVar where
@@ -1400,7 +1357,7 @@ instance Bin IType where
                      n -> internalError $ "BinData.Bin(IType).readBytes: " ++ show n
 
     -- IType is shared
-    toBin t = Out [IT t] ()
+    toBin t = writeShared bwITypeCache (itype_key t) t
     fromBin = readShared
 
 instance Bin IKind where
@@ -1428,104 +1385,47 @@ instance Bin UndefKind where
                      n -> internalError $ "BinData.Bin(UndefKind).readBytes: " ++ show n
 
 -- ------------------------------------------------------------------
--- This is a debugging facility to help in determining what structures
--- contribute the most bytes to the output byte stream.
+-- Running the buffered Out writer
 
--- XXX This should be a trace flag, but tracing can overflow the stack
--- when the data is too large, so I am leaving it as a compile-time
--- setting for now.
-trace_bindata :: Bool
-trace_bindata = False
+runBinWriter :: (Ptr Word8 -> Int -> IO ()) -> Out () -> IO ()
+runBinWriter flushFn act = do
+  sRef  <- newIORef unknown
+  iRef  <- newIORef unknown
+  pRef  <- newIORef unknown
+  tRef  <- newIORef unknown
+  itRef <- newIORef unknown
+  allocaBytes bwBufSize $ \buf ->
+    alloca $ \posPtr -> do
+      poke posPtr 0
+      let bw = BinWriter
+            { bwStringCache   = sRef
+            , bwIdCache       = iRef
+            , bwPositionCache = pRef
+            , bwTypeCache     = tRef
+            , bwITypeCache    = itRef
+            , bwBuf           = buf
+            , bwPos           = posPtr
+            , bwFlush         = flushFn
+            }
+      unOut act bw
+      !remPos <- peek posPtr
+      when (remPos > 0) $
+        flushFn buf remPos
 
-type Histogram = M.Map String (Integer, Integer, Integer)
-
-incr :: (Integer, Integer, Integer ) -> (Integer, Integer, Integer)
-     -> (Integer, Integer, Integer)
-incr (x1,y1,z1) (x2,y2,z2) = (x1+x2, y1+y2, z1+z2)
-
-updateBytes :: [String] -> Integer -> Histogram -> Histogram
-updateBytes [] _ h = h
--- updateBytes (s:ss) n h = let upds = (s, (n,0,n)):[(p, (0,0,n)) | p <- ss]
---                          in map_insertManyWith incr upds h
-updateBytes (s:_) n h = M.insertWith incr s (n,0,n) h
-
-incrSection :: String -> Histogram -> Histogram
-incrSection s h = M.insertWith incr s (0,1,0) h
-
-showHist :: Histogram -> String
-showHist hist = let buckets = sort [ (n1,n2,n3,s)
-                                   | (s,(n1,n2,n3)) <- (M.toList hist) ]
-                    ls = [ (show n1) ++ " (" ++ (show n3) ++ ") count = " ++
-                           (show n2) ++ " : " ++ s
-                         | (n1,n2,n3,s) <- buckets ]
-                    total = [ "----------------------------"
-                            , (show (sum [ n | (n,_,_,_) <- buckets]))
-                            ]
-                in unlines (ls ++ total)
-
-buildHistogram :: [BinElem] -> Histogram
-buildHistogram bes = snd (foldl build (["<UNCLAIMED>"], M.empty) bes)
-  where build ([], _) _ = internalError "unbalanced accounting marks"
-        build (sec, hist) (B b) =
-          (sec, updateBytes sec (toInteger (length b)) hist)
-        build (sec, hist) (Start s) = ((s:sec), incrSection s hist)
-        build ((_:sec), hist) End   = (sec, hist)
-        build _ x = internalError $ "unexpected BinElem: " ++ (show x)
-
--- ------------------------------------------------------------------
-
--- Convert BinData containing shared elements to BinData containing
--- only B elements, where the shared elements are put in the binary
--- stream the first time they occur and referenced by index thereafter.
-
--- This converts a BinElem for a shared value into BinData
--- matching (Left value) the first time it is encountered
--- and (Right idx) each time afterward, updating the cache
--- to track known values.
-share :: BinElem -> BinCache -> ([BinElem], BinCache)
-share (S s)   bc = share' s s bc
-share (I i)   bc = share' (id_key i) i bc
-share (P p)   bc = share' p p bc
-share (T t)   bc = share' (type_key t) t bc
-share (IT t)  bc = share' (itype_key t) t bc
--- share (ASL l) bc = share' l l bc
-share be      bc = ([be], bc)
-
-share' :: (Bin v, Shared k v) => k -> v -> BinCache -> ([BinElem], BinCache)
-share' k x bc =
-          case (knownAs k x bc) of
-            (Just idx) -> (out_data $ do { putI 1; writeBytes idx }, bc)
-            Nothing    -> (out_data $ do { putI 0; writeBytes x },
-                           addKey k x bc)
-
-
-compress :: [BinElem] -> [BinElem]
-compress bes = compress' (bes, unknownCache)
-  where compress' ((x@(B _):xs), cache) = x:(compress' (xs, cache))
-        compress' ((x@(Start _):xs), cache) = x:(compress' (xs, cache))
-        compress' ((x@(End):xs), cache) = x:(compress' (xs, cache))
-        compress' ((x:xs), cache) =
-          let (bes, cache') = share x cache
-          in -- trace ((show x) ++ " -> " ++ (show bes)) $
-             compress' (bes ++ xs, cache')
-        compress' ([], _) = []
-
--- Run the Out monad and extract a byte stream.  The resulting
--- byte stream is generated lazily through the monad and preserves
--- sharing.
-
-runOut :: Out () -> [Byte]
-runOut (Out xs _) = let bes   = compress $ toList xs
-                        bytes = concat [ bs | B bs <- bes ]
-                    in -- trace ("xs = " ++ (show xs)) $
-                       -- trace ("bytes = " ++ (show bytes)) $
-                       if trace_bindata
-                       then trace (showHist (buildHistogram bes)) $ bytes
-                       else bytes
+-- Stream encoded binary directly to an open binary Handle
+encodeToHandle :: (Bin a) => Handle -> a -> IO ()
+encodeToHandle hdl x = runBinWriter (hPutBuf hdl) (toBin x)
 
 -- Convenience function for encoding structures in the Bin typeclass
 encode :: (Bin a) => a -> [Byte]
-encode x = runOut (toBin x)
+encode x = unsafePerformIO $ do
+  chunksRef <- newIORef []
+  let collect ptr len = do
+        bs <- BS.packCStringLen (castPtr ptr, len)
+        modifyIORef' chunksRef (bs :)
+  runBinWriter collect (toBin x)
+  chunks <- readIORef chunksRef
+  return (concatMap BS.unpack (reverse chunks))
 
 runIn :: In a -> BS.ByteString -> Bool -> (a, Int, String)
 runIn (In f) bs do_hash =

@@ -1,6 +1,7 @@
 {-# LANGUAGE DeriveDataTypeable, FlexibleInstances, TypeSynonymInstances #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE ImplicitParams #-}
+{-# LANGUAGE BangPatterns #-}
 module IExpandUtils(
         HPred, PExpr(..), pExprToHExpr, predToIExpr, pConj, pConjs,
         pAtom, pIf, pSel, normPConj,
@@ -75,6 +76,7 @@ import Data.Char(isAlphaNum)
 import System.Time -- XXX: from old-time package
 import Debug.Trace(traceM)
 import qualified Data.Array as Array
+import qualified Data.IntMap.Strict as IM
 import qualified Data.Map as M
 import qualified Data.Set as S
 import qualified Data.Generics as Generic
@@ -101,7 +103,7 @@ import ISyntaxUtil
 import Prim
 import Wires
 import IWireSet
-import Pragma(PProp(..), SPIdMap, substSchedPragmaIds,
+import Pragma(PProp(..), SPIdMap, ISchedulePragma, substSchedPragmaIds,
               extractSchedPragmaIds, removeSchedPragmaIds)
 import Util
 import Verilog(vKeywords, vIsValidIdent)
@@ -232,7 +234,11 @@ normPConj' (PConj ps) =
     let
         un (PConj ps) = S.toList ps
 
-        f p@(PAtom _) = if p `elem` as then [] else [p]
+        -- the atoms
+        (as, if_or_sels) = partition isPAtom (S.toList ps)
+        asSet = S.fromList as
+
+        f p@(PAtom _) = if S.member p asSet then [] else [p]
         f (PIf c (PConj ts) (PConj es)) = un (pIf' c ts_norm es_norm)
           where ts' = map f (S.toList ts)
                 ts_norm = PConj (S.fromList (concat ts'))
@@ -241,9 +247,6 @@ normPConj' (PConj ps) =
         f (PSel idx idx_sz es) = un (pSel idx idx_sz es_norm)
           where es' = map (map f . un) es
                 es_norm = map (PConj . S.fromList . concat) es'
-
-        -- the atoms
-        (as, if_or_sels) = partition isPAtom (S.toList ps)
 
         -- merge all the PIf with common conditions
         ifmap = M.fromListWith pairConj
@@ -297,9 +300,14 @@ pExprToHExpr (P p e) = iePrimWhenPred (iGetType e) p e
 -- XXX  Perhaps better would be to generate this info along with the p-term.
 
 canLiftCond :: HExpr -> G Bool
-canLiftCond e = return $ fst $ canLiftCond' M.empty e
+canLiftCond e = do
+    ref <- gets (heapCanLiftRef . ro)
+    m <- liftIO (readIORef ref)
+    let (b, !m') = canLiftCond' m e
+    liftIO (writeIORef ref m')
+    return b
 
-canLiftCond' :: M.Map Int Bool -> HExpr -> (Bool, M.Map Int Bool)
+canLiftCond' :: IM.IntMap Bool -> HExpr -> (Bool, IM.IntMap Bool)
 -- value portion of an ActionValue
 -- the select should only survive if it is surrounding a method call
 -- or foreign function call, so no check of "e" is needed
@@ -331,17 +339,17 @@ canLiftCond' m (ICon _ (ICLazyArray arr_ty arr u)) =
 canLiftCond' m (ICon _ _) = (True, m)
 canLiftCond' m ref@(IRefT t p poss r) =
     -- only follow references for which we haven't yet computed the answer
-    case M.lookup p m of
+    case IM.lookup p m of
       Nothing ->
           -- implicit conditions will have been dealt with previously,
           -- so we unheap with NoImp
           let (b, m') = canLiftCond' m (unheapNFNoImpEvil ref)
-          in  (b, M.insert p b m')
+          in  (b, IM.insert p b m')
       Just b  -> (b, m)
 canLiftCond' m e =
     internalError ("IExpandUtils.canLiftCond unexpected " ++ (ppReadable e))
 
-canLiftCond'_List :: M.Map Int Bool -> [HExpr] -> (Bool, M.Map Int Bool)
+canLiftCond'_List :: IM.IntMap Bool -> [HExpr] -> (Bool, IM.IntMap Bool)
 canLiftCond'_List m es =
     let fn e (b, accum_m) = if b then canLiftCond' accum_m e else (b, accum_m)
     in  foldr fn (True, m) es
@@ -490,7 +498,8 @@ type G = StateT GState IO
 unsafeDerefHeap :: HeapData -> HeapCell
 unsafeDerefHeap (HeapData ref) = unsafePerformIO (readIORef ref)
 
--- read-only evaluator state
+-- read-only evaluator state (plus mutable IORefs for hot counters/caches
+-- so hot updates don't copy the large GState record)
 data GStateRO = GStateRO {
         errHandle :: !ErrorHandle,
         symtab :: !SymTab,
@@ -499,13 +508,18 @@ data GStateRO = GStateRO {
         checkMaxStep :: !Bool,
         maxStep :: !Integer,
         stepWarnInterval :: !Integer,
-        flags :: !Flags
+        flags :: !Flags,
+        stepNoRef :: !(IORef Integer),
+        nextWarnStepRef :: !(IORef Integer),
+        hpRef :: !(IORef HeapPointer),
+        heapWiresRef :: !(IORef (IM.IntMap HWireSet)),
+        heapBNotsRef :: !(IORef (IM.IntMap HExpr)),
+        heapCanLiftRef :: !(IORef (IM.IntMap Bool)),
+        defCacheRef :: !(IORef (M.Map Id HExpr))
         }
 
 -- full evaluator state
 data GState = GState {
-        stepNo       :: !Integer, -- evaluation step
-        nextWarnStep :: !Integer, -- next step to issue an evaluation warning at
         profilingMap :: !(M.Map Id (M.Map Position Int)), -- map from definitions to number of entries for profiling
 
         stateNo      :: !Int, -- unique number for state variables
@@ -529,23 +543,15 @@ data GState = GState {
         newClockDomain :: !ClockDomain, -- to generate unique ids for clock families
         newResetId     :: !ResetId, -- to generate unique ids for resets
 
-        hp             :: !HeapPointer, -- next unique id for a new heap reference
-
-        -- This is a cache for "extractWires", so that it doesn't re-walk a
-        -- a heap reference that we've already walked.
-        -- XXX this could be stored in the heap cells?
-        heapWires      :: !(M.Map HeapPointer HWireSet),
-
-        -- This is a cache for "pushBNot" (see IExpand), so that pushing a
-        -- negation through a shared if-DAG is O(cells), not O(paths).
-        heapBNots      :: !(M.Map HeapPointer HExpr),
-
         -- XXX what is the Id? flattened name?
         vars           :: [(Id, HStateVar)], -- instantiated verilog modules
         portTypeMap    :: PortTypeMap, -- map of state var -> port -> type
 
-        rules          :: HRules,    -- accumulated rules
-        newRuleSuffix  :: Integer,   -- store for creating unique names when ruleNameCheck is off
+        rulesSp        :: !([ISchedulePragma] -> [ISchedulePragma]), -- accumulated rule pragmas (DList)
+        rulesList      :: !([HRule] -> [HRule]),                     -- accumulated rules (DList)
+        ruleIdSet      :: !(S.Set Id),                               -- set of already-used rule Ids
+        ruleNextSuffix :: !(M.Map Id Integer),                       -- next candidate suffix per base rule Id
+        newRuleSuffix  :: !Integer,   -- store for creating unique names when ruleNameCheck is off
 
         -- scope for scheduling attribute names
         schedNameScope  :: SchedNameScope,
@@ -586,9 +592,6 @@ data GState = GState {
         -- record whether the design is specific to a backend
         backend_specific :: !Bool,
 
-        -- cache partially-evaluated top-level definitions
-        defCache :: !(M.Map Id HExpr),
-
         -- cache dynamically evaluated CSyntax expressions
         cexprCache :: !(M.Map (CExpr, IType) HExpr),
 
@@ -608,19 +611,31 @@ initGState :: ErrorHandle -> Flags ->
               SymTab -> M.Map Id HExpr ->
               IATFCache ->
               Id -> Bool -> [PProp] ->
-              GState
-initGState errh flags symt alldefs atf_cache defId is_noinlined_func pps =
+              IO GState
+initGState errh flags symt alldefs atf_cache defId is_noinlined_func pps = do
+    stepRef <- newIORef 0
+    warnRef <- newIORef (redStepsWarnInterval flags)
+    hpR     <- newIORef 0
+    hwR     <- newIORef IM.empty
+    hbR     <- newIORef IM.empty
+    hclR    <- newIORef IM.empty
+    dcR     <- newIORef M.empty
     let gsro = GStateRO { errHandle = errh,
                           symtab = symt,
                           checkMaxStep = redStepsMaxIntervals flags /= 0,
                           maxStep = redSteps flags,
                           stepWarnInterval = redStepsWarnInterval flags,
                           flags = flags,
-                          defenv = alldefs
+                          defenv = alldefs,
+                          stepNoRef = stepRef,
+                          nextWarnStepRef = warnRef,
+                          hpRef = hpR,
+                          heapWiresRef = hwR,
+                          heapBNotsRef = hbR,
+                          heapCanLiftRef = hclR,
+                          defCacheRef = dcR
                         }
-        gs = GState { stepNo = 0,
-                      nextWarnStep = redStepsWarnInterval flags,
-                      stateNo = 0,
+        gs = GState { stateNo = 0,
                       stateNameMap = M.empty,
                       stateLocMap = M.empty,
                       commentsMap = M.empty,
@@ -628,12 +643,12 @@ initGState errh flags symt alldefs atf_cache defId is_noinlined_func pps =
                       newClockId = initClockId,
                       newClockDomain = initClockDomain,
                       newResetId = initResetId,
-                      hp = 0,
-                      heapWires = M.empty,
-                      heapBNots = M.empty,
                       vars = [],
                       portTypeMap = M.empty,
-                      rules = iREmpty,
+                      rulesSp = id,
+                      rulesList = id,
+                      ruleIdSet = S.empty,
+                      ruleNextSuffix = M.empty,
                       newRuleSuffix = 0,
                       schedNameScope = emptySchedNameScope,
                       profilingMap = M.empty,
@@ -656,14 +671,13 @@ initGState errh flags symt alldefs atf_cache defId is_noinlined_func pps =
                       clk_ancestry_map = M.empty,
                       port_wires = M.empty,
                       backend_specific = False,
-                      defCache = M.empty,
                       cexprCache = M.empty,
                       savedRules = [],
                       badEvaluation = False,
                       aggressive_cond = aggImpConds flags,
                       atfCache = atf_cache
  }
-    in  gs
+    return gs
 
 data GOutput a = GOutput { go_clock_domains :: [(ClockDomain, [HClock])],
                            go_resets   :: [HReset],
@@ -687,7 +701,7 @@ runG :: ErrorHandle -> Flags ->
         Id -> Bool -> [PProp] -> G a ->
         IO (GOutput a)
 runG errh flags symt alldefs atf_cache defId is_noinlined_func pps gFn =
-  do let gs = initGState errh flags symt alldefs atf_cache defId is_noinlined_func pps
+  do gs <- initGState errh flags symt alldefs atf_cache defId is_noinlined_func pps
      (retval, gs') <- runStateT gFn gs
      -- convert the relevant info in the final GState into the GOutput
      do
@@ -721,6 +735,8 @@ runG errh flags symt alldefs atf_cache defId is_noinlined_func pps gFn =
          let rblobs = savedRules gs'
          when (not (null rblobs)) $
              internalError ("IExpandUtils.runG - unexpanded ruleblobs: " ++ ppReadable rblobs)
+         finalSteps <- readIORef (stepNoRef (ro gs'))
+         finalHp    <- readIORef (hpRef (ro gs'))
          return $ (GOutput {
                      go_clock_domains = (M.toList (clock_domains gs')),
                      go_resets = (all_resets gs'),
@@ -728,9 +744,9 @@ runG errh flags symt alldefs atf_cache defId is_noinlined_func pps gFn =
                      go_port_types = portTypeMap gs',
                      go_vclockinfo = vclockinfo,
                      go_vresetinfo = vresetinfo,
-                     go_rules = rules gs',
-                     go_steps = stepNo gs',
-                     go_hp = hp gs',
+                     go_rules = IRules (rulesSp gs' []) (rulesList gs' []),
+                     go_steps = finalSteps,
+                     go_hp = finalHp,
                      go_profile = profilingMap gs',
                      go_comments_map = M.toList (commentsMap gs'),
                      go_backend_specific = backend_specific gs',
@@ -781,34 +797,65 @@ eNoNF e =
 -- and that stepWarnInterval > 0
 step :: Id -> G ()
 step i = do s <- get
-            -- do common update
-            let c = stepNo s
-            let s' = s { stepNo = c + 1 }
-            if (doProfile) then do
+            let gsro = ro s
+            !c <- liftIO $ do
+              !c0 <- readIORef (stepNoRef gsro)
+              writeIORef (stepNoRef gsro) $! (c0 + 1)
+              return c0
+            when doProfile $ do
               let prof = profilingMap s
               let pos_map = M.singleton (getPosition i) 1
               let prof' = M.insertWith (M.unionWith (+)) i pos_map prof
-              put (s' { profilingMap = prof' })
-             else put s'
+              put (s { profilingMap = prof' })
 
-            let w = nextWarnStep s
+            !w <- liftIO $ readIORef (nextWarnStepRef gsro)
 
             when (c == w) $ do
-              let check = checkMaxStep (ro s)
-              let m = maxStep (ro s)
+              let check = checkMaxStep gsro
+              let m = maxStep gsro
               -- can only hit the max step if we would issue a warning
               if (check && c == m) then
                 errG (getIdPosition i, ETooManySteps (pfpString i) (itos m))
-               else do let w_i = stepWarnInterval (ro s)
-                       let w' = w + w_i
+               else do let w_i = stepWarnInterval gsro
+                       let !w' = w + w_i
                        when (badEvaluation s) $
                          errG (getIdPosition i, EStepsIntervalError (pfpString i) c w_i)
                        eWarning (getIdPosition i, WTooManySteps (pfpString i) c w' m)
                        s' <- get
                        when doProfile $ liftIO (putStrLn (ppReadable (profilingMap s')))
-                       put s' { nextWarnStep = w' }
+                       liftIO $ writeIORef (nextWarnStepRef gsro) w'
 
 -- ---------------
+
+uniquifyNewRules :: S.Set Id -> M.Map Id Integer -> IRules a
+                 -> (S.Set Id, M.Map Id Integer, IRules a)
+uniquifyNewRules idSet nextMap r2@(IRules sps2 rs2) =
+  let step (!setAcc, !nxtAcc, !rmap) r =
+        let checkid = getIRuleId r
+        in if checkid `S.member` setAcc
+           then
+             let (rootid, suffix) = stripId_Suffix checkid
+                 prevNext = M.findWithDefault 1 rootid nxtAcc
+                 start = max (suffix + 1) prevNext
+                 tryN !n =
+                   let cand = addId_Suffix rootid n
+                   in if cand `S.member` setAcc then tryN (n + 1) else (cand, n)
+                 (newid, usedN) = tryN start
+                 setAcc' = S.insert newid setAcc
+                 nxtAcc' = if suffix + 1 <= prevNext
+                           then M.insert rootid (usedN + 1) nxtAcc
+                           else nxtAcc
+             in (setAcc', nxtAcc', M.insert checkid newid rmap)
+           else (S.insert checkid setAcc, nxtAcc, rmap)
+      (idSet', nextMap', rmap) = foldl' step (idSet, nextMap, M.empty) rs2
+      r2' = if M.null rmap
+            then r2
+            else let sps2' = substSchedPragmaIds rmap sps2
+                     rs2'  = map (\r -> case M.lookup (irule_name r) rmap of
+                                          Nothing -> r
+                                          Just nid -> r { irule_name = nid }) rs2
+                 in IRules sps2' rs2'
+  in (idSet', nextMap', r2')
 
 addRules :: HRules -> G ()
 addRules rs = do
@@ -826,11 +873,16 @@ addRules rs = do
       internalError ("IExpandUtils.addRules: invalid elabProgress")
 
   flags <- getFlags
-  suf <- getNewRuleSuffix
-  -- this is like iRUnion, but with different attribute checking
-  let cur_rules@(IRules sps1 rs1) = (rules s)
-      (suf', rs') = uniquifyRules flags suf cur_rules rs
-  updNewRuleSuffix suf'
+  rs' <- if (ruleNameCheck flags)
+         then do
+           let (idSet', nextMap', r') = uniquifyNewRules (ruleIdSet s) (ruleNextSuffix s) rs
+           put s { ruleIdSet = idSet', ruleNextSuffix = nextMap' }
+           return r'
+         else do
+           suf <- getNewRuleSuffix
+           let (suf', r') = uniquifyRules flags suf iREmpty rs
+           updNewRuleSuffix suf'
+           return r'
 
   -- check the names in attributes of the new rules
   -- (any errors are deferred and it returns the rules without bad Ids)
@@ -839,8 +891,10 @@ addRules rs = do
   -- add the new rule names to the scope
   -- XXX The IRule should contain the right name to start with
   -- XXX rather than using remIStateLocPrefix (like popModuleSchedNameScope)
-  let addFn (IRule { irule_name = rId } ) =
-          (remIStateLocPrefix cur_ns rId, SNI_Rule rId)
+  let prefix = getIdBaseString $ stateLocToPrefix cur_ns
+      rem_prefix = remIStateLocPrefixStr cur_ns prefix
+      addFn (IRule { irule_name = rId } ) =
+          (rem_prefix rId, SNI_Rule rId)
       new_map_entries = map addFn rs2
       -- there should be no conflicts, when using remIStateLocPrefix
       conflictFn v1 v2 = internalError
@@ -851,17 +905,12 @@ addRules rs = do
   --traceM("ADD: rs2 = " ++ ppReadable rs2)
   --traceM("ADD: new_map_entries = " ++ ppReadable new_map_entries)
   --traceM("ADD: map = " ++ ppReadable cur_nameMap')
-  s <- get
-  put (s { schedNameScope = newScope })
-  -- add the rules themselves to the monad
-  s <- get
-  let new_rules =
-          -- As the size of rs1 grows, it's more efficient to add to the front
-          -- XXX We should consider a better data structure
+  s' <- get
+  let (sps', rs_list') =
           if (ruleNameCheck flags)
-          then (IRules (sps1 ++ sps2) (rs1 ++ rs2))
-          else (IRules (sps2 ++ sps1) (rs2 ++ rs1))
-  put (s { rules = new_rules } )
+          then (rulesSp s' . (sps2 ++), rulesList s' . (rs2 ++))
+          else ((sps2 ++) . rulesSp s', (rs2 ++) . rulesList s')
+  put (s' { schedNameScope = newScope, rulesSp = sps', rulesList = rs_list' })
 
 checkAddRulesAttributes :: IStateLoc -> M.Map Id SchedNameInfo -> IRules a ->
                            G (IRules a)
@@ -1172,14 +1221,8 @@ popModuleSchedNameScope = do
                 = parentFrame
             -- function to qualify cur names
             -- XXX This is what needs updating, to re-uniquify names
-            rem_prefix = remIStateLocPrefix parent_ns
-            -- remove method names while updating the rule names
-            -- XXX the use of remIStateLocPrefix is what needs updating,
-            -- XXX to re-uniquify names instead
-            mkParentPair (i, SNI_Method {}) = Nothing
-            mkParentPair (i, SNI_Rule ui) = Just (rem_prefix ui, SNI_Rule ui)
-            -- update the parent frame
-            new_map_entries = mapMaybe mkParentPair (M.toList cur_nameMap)
+            parent_prefix = getIdBaseString $ stateLocToPrefix parent_ns
+            rem_prefix = remIStateLocPrefixStr parent_ns parent_prefix
             -- there should not be conflicts
             -- XXX ignored levels can have conflicts when we try add to add
             -- XXX what was copied from the parent; this might argue for
@@ -1189,8 +1232,10 @@ popModuleSchedNameScope = do
             conflictFn v1 v2 = internalError
                                  ("popModuleSchedNameScope: conflict: "
                                   ++ ppReadable (v1,v2))
-            parent_nameMap' = map_insertManyWith conflictFn
-                                  new_map_entries parent_nameMap
+            insertRule acc _ (SNI_Method {}) = acc
+            insertRule acc _ v@(SNI_Rule ui) =
+                M.insertWith conflictFn (rem_prefix ui) v acc
+            parent_nameMap' = M.foldlWithKey' insertRule parent_nameMap cur_nameMap
             parentFrame' =
                 SchedNameFrame parent_ns parent_cnt parent_nameMap' parent_ep
             newScope = (parentFrame' : frames)
@@ -1203,8 +1248,11 @@ popModuleSchedNameScope = do
 
 remIStateLocPrefix :: IStateLoc -> Id -> Id
 remIStateLocPrefix ns i =
-  let prefix = getIdBaseString $ stateLocToPrefix ns
-      i_str   = getIdBaseString i
+  remIStateLocPrefixStr ns (getIdBaseString $ stateLocToPrefix ns) i
+
+remIStateLocPrefixStr :: IStateLoc -> String -> Id -> Id
+remIStateLocPrefixStr ns prefix i =
+  let i_str   = getIdBaseString i
       rem [] cs = cs
       rem (p:ps) (c:cs) | (p == c) = rem ps cs
       rem _ _ = internalError
@@ -2478,10 +2526,12 @@ improveCellName e _ = inferName e
 -- snapshot of another heap cell read while inferring the name.
 addHeapCell :: String -> HeapCell -> G (HeapPointer, HeapData)
 addHeapCell tag cell = do
-  s <- get
-  let p = hp s
-  ref <- deepseq (hc_name cell) $ liftIO (newIORef (cell))
-  put (s { hp = p+1 })
+  hpR <- gets (hpRef . ro)
+  (!p, ref) <- deepseq (hc_name cell) $ liftIO $ do
+    !p0 <- readIORef hpR
+    writeIORef hpR $! (p0 + 1)
+    r <- newIORef cell
+    return (p0, r)
   when doTraceHeapAlloc $ traceM("addHeapCell(" ++ show p ++ "): " ++ tag ++ "\n")
   return (p, HeapData ref)
 
@@ -2677,28 +2727,26 @@ mergeATFCache new_entries =
       modify (\s -> s { atfCache = mergeIATFCaches new_entries (atfCache s) })
 
 {-# INLINE getWireSetCache #-}
-getWireSetCache :: G (M.Map HeapPointer HWireSet)
-getWireSetCache = do s <- get
-                     return (heapWires s)
+getWireSetCache :: G (IM.IntMap HWireSet)
+getWireSetCache = do ref <- gets (heapWiresRef . ro)
+                     liftIO (readIORef ref)
 
 {-# INLINE updWireSetCache #-}
 updWireSetCache :: HeapPointer -> HWireSet -> G ()
 updWireSetCache p ws = do
-  s <- get
-  let cache' = M.insert p ws (heapWires s)
-  put s { heapWires = cache' }
+  ref <- gets (heapWiresRef . ro)
+  liftIO $ modifyIORef' ref (IM.insert p ws)
 
 {-# INLINE getBNotCache #-}
-getBNotCache :: G (M.Map HeapPointer HExpr)
-getBNotCache = do s <- get
-                  return (heapBNots s)
+getBNotCache :: G (IM.IntMap HExpr)
+getBNotCache = do ref <- gets (heapBNotsRef . ro)
+                  liftIO (readIORef ref)
 
 {-# INLINE updBNotCache #-}
 updBNotCache :: HeapPointer -> HExpr -> G ()
 updBNotCache p e = do
-  s <- get
-  let cache' = M.insert p e (heapBNots s)
-  put s { heapBNots = cache' }
+  ref <- gets (heapBNotsRef . ro)
+  liftIO $ modifyIORef' ref (IM.insert p e)
 
 {-# INLINE getModuleName #-}
 getModuleName :: G String
@@ -2919,16 +2967,14 @@ cacheDef :: Id -> IType -> HExpr -> G HExpr
 cacheDef i t e | unCacheableType t = return e
 cacheDef i t e@(ICon {}) = return e
 cacheDef i t e = do
-  s <- get
-  let m = defCache s
+  ref <- gets (defCacheRef . ro)
+  m <- liftIO (readIORef ref)
   case (M.lookup i m) of
     Just e' -> do when doTraceDefCache $
                     traceM ("cache hit: " ++ ppReadable (i, t, e'))
                   return e'
     Nothing -> do e' <- toHeap "cache-def" t e (Just i)
-                  s <- get
-                  let m' = M.insert i e' m
-                  put (s { defCache = m' })
+                  liftIO $ modifyIORef' ref (M.insert i e')
                   when doTraceDefCache $
                     traceM ("cache miss: " ++ ppReadable (i, t))
                   return e'
@@ -2959,22 +3005,23 @@ insertCExprCache ce it e = do
 -- Scheduling attributes are updated to account for changes in the names.
 cleanupFinalRules :: Flags -> IRules a -> IRules a
 cleanupFinalRules flags (IRules sps rs) = IRules sps' (reverse rs')
-  where (_, id_rename_map, rs') = foldl foldFn (S.empty, M.empty, []) rs
+  where (_, _, id_rename_map, rs') = foldl' foldFn (S.empty, M.empty, M.empty, []) rs
         -- rename Ids in the attributes, but keep their original positions
         -- (we want the Ids to point to the user-written names in the source)
         sps' = substSchedPragmaIds id_rename_map sps
-        uniqueFn seen = if (ruleNameCheck flags)
-                        then makeUniqueRuleString seen
-                        else id
+        doCheck = ruleNameCheck flags
         -- fold over the list, keep tracking of names that have been seen
         -- and renaming duplicates
-        foldFn :: (S.Set String, SPIdMap, [IRule a]) -> IRule a ->
-                  (S.Set String, SPIdMap, [IRule a])
-        foldFn (seen, rename_map, rs) r@(IRule { irule_name = i } ) =
+        foldFn :: (S.Set String, M.Map String Integer, SPIdMap, [IRule a]) -> IRule a ->
+                  (S.Set String, M.Map String Integer, SPIdMap, [IRule a])
+        foldFn (!seen, !nxtMap, !rename_map, rs_acc) r@(IRule { irule_name = i } ) =
             let fs = getIdBaseString i
+                clean_fs = cleanupRuleName fs
                 -- clean up non-alphanum characters;
                 -- uniquify the name, if this introduced a clash
-                fs' = uniqueFn seen $ cleanupRuleName fs
+                (fs', nxtMap') = if doCheck
+                                 then makeUniqueRuleString seen nxtMap clean_fs
+                                 else (clean_fs, nxtMap)
                 -- add this to the list of seen names
                 seen' = S.insert fs' seen
                 -- add the RL_ prefix and mark with property
@@ -2982,9 +3029,9 @@ cleanupFinalRules flags (IRules sps rs) = IRules sps' (reverse rs')
                 -- update the rename map
                 -- (always necessary, because we always add RL_
                 rename_map' = M.insert i new_i rename_map
-                rs' = (( r { irule_name = new_i } ):rs)
+                rs_acc' = (( r { irule_name = new_i } ):rs_acc)
             in
-                (seen', rename_map', rs')
+                (seen', nxtMap', rename_map', rs_acc')
 
 -- For Classic, replace spaces with underscore.
 -- All other non-alpha/num/underscore characters are filtered.
@@ -2994,18 +3041,20 @@ cleanupRuleName i = filter legalChar $ map replace i
         replace ' ' = '_'
         replace c = c
 
-makeUniqueRuleString :: S.Set String -> String -> String
-makeUniqueRuleString seen str =
+makeUniqueRuleString :: S.Set String -> M.Map String Integer -> String
+                     -> (String, M.Map String Integer)
+makeUniqueRuleString seen nxtMap str =
     if (S.notMember base_str seen)
-    then base_str else makeUniqueString 1
+    then (base_str, nxtMap)
+    else makeUniqueString (M.findWithDefault 1 base_str nxtMap)
   where
     -- XXX replacing with "unnamed" here may not be necessary
     base_str = if (str == "") then s_unnamed else str
-    makeUniqueString :: Integer -> String
-    makeUniqueString n =
+    makeUniqueString :: Integer -> (String, M.Map String Integer)
+    makeUniqueString !n =
           let str' = base_str ++ "_" ++ itos n
           in  if (S.notMember str' seen)
-              then str'
+              then (str', M.insert base_str (n+1) nxtMap)
               else makeUniqueString (n+1)
 
 -- #############################################################################
@@ -3388,7 +3437,7 @@ extractWireSet x =
         ?st = \ p _ ws -> lift $ updWireSetCache p ws
         ?lk = \ p _ -> do
                 cache <- lift $ getWireSetCache
-                return $ M.lookup p cache
+                return $ IM.lookup p cache
         ?upd = \ e_orig e -> return e
     in
         evalStateT (extractWires x) S.empty
