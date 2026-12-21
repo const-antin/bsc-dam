@@ -151,10 +151,12 @@ rSchedule' moduleId rFlag rMaxs areSimult mu@(mId, uses0) =
          when trace_uugraph
              (traceM $ "rSchedule: uugraph:\n" ++ ppReadable g)
          -- when (rMax <= 0) (verifySC g)
-         if length uses > 16 && fromInteger rMax >= length uses
-           then return (M.singleton mId (M.fromList (zip (map fst uses) [1..])), [])
-           else do (colors, drops) <- color rMax dropEdges g
-                   return (M.singleton mId colors, drops)
+         if rMax <= 0
+           then return (M.singleton mId (M.fromList [(u, 1) | (u, _) <- uses]), [])
+           else if length uses > 16 && fromInteger rMax >= length uses
+             then return (M.singleton mId (M.fromList (zip (map fst uses) [1..])), [])
+             else do (colors, drops) <- color rMax dropEdges g
+                     return (M.singleton mId colors, drops)
 
 
 -- ==============================
@@ -311,8 +313,12 @@ colorBk rMaxL cs es (Edge e : vs) = colorBk rMaxL cs (e:es) vs
 
 colorable :: Integer -> UUGraph -> UniqueUse -> Bool
 colorable rMax g v =
-    (toInteger $ foldr1 max $ map length $ G.ncc $
-        G.filterVertices g (`elem` v:G.neighbors g v)) <= rMax
+    let ns = G.neighbors g v
+    in  if toInteger (length ns) < rMax
+        then True
+        else let keep = S.fromList (v : ns)
+             in  (toInteger $ foldr1 max $ map length $ G.ncc $
+                     G.filterVertices g (`S.member` keep)) <= rMax
 
 
 pickColor :: [Integer] -> M.Map UniqueUse Integer -> (a, [UniqueUse]) -> Integer

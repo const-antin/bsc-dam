@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 -- |The GraphPaths module provides an efficient mechanism for
 -- recording the set of paths between nodes in a directed graph.
 -- The GraphPaths routines operate in the IO monad because they
@@ -11,9 +12,13 @@ module GraphPaths ( -- *Types
                   , isAcyclic
                   ) where
 
-import Control.Monad (when,unless)
+import Control.Monad (when, unless, forM_)
 
+import Data.Array ((!))
+import Data.Array.Base (unsafeRead, unsafeWrite)
 import Data.Array.IO
+import qualified Data.Graph as G
+import qualified Data.Tree as T
 import qualified Data.Map as M
 import qualified Data.Set as S
 import Data.Word
@@ -21,77 +26,78 @@ import Data.Bits
 
 -- import Debug.Trace(traceM)
 
--- |A packed bit matrix
+-- |A packed bit matrix (64-bit words for fast transitive closure)
 data BitMatrix =
-    BitMatrix { rows :: Word32
-              , cols :: Word32
-              , words_per_row :: Word32
-              , arr :: IOUArray Word32 Word32
+    BitMatrix { rows :: !Int
+              , cols :: !Int
+              , words_per_row :: !Int
+              , arr :: !(IOUArray Int Word64)
               }
 
 -- |Find the word index and bit within the word corresponding
 -- |to the [r,c] bit of the matrix
-convIdx :: BitMatrix        -- ^ the boolean matrix
-        -> Word32           -- ^ row index
-        -> Word32           -- ^ column index
-        -> (Word32,Int)     -- ^ word index and bit offset within the array
+convIdx :: BitMatrix -> Int -> Int -> (Int, Int)
 convIdx mat r c =
-    let start_of_row = r * (words_per_row mat)
-        (word_idx,offset) = c `quotRem` 32
-    in (start_of_row + word_idx, fromIntegral offset)
+    let !start_of_row = r * words_per_row mat
+        !word_idx = c `shiftR` 6
+        !offset = c .&. 63
+    in (start_of_row + word_idx, offset)
+{-# INLINE convIdx #-}
 
 -- |Internal helper function to extract the [r,c] bit from a matrix
-isBitSet :: BitMatrix -- ^the boolean matrix
-         -> Word32    -- ^row of entry to test
-         -> Word32    -- ^column of entry to test
-         -> IO Bool   -- ^result is true if mat[r,c] is set
+isBitSet :: BitMatrix -> Int -> Int -> IO Bool
 isBitSet mat r c =
-    do let (word_idx,offset) = convIdx mat r c
-       word <- readArray (arr mat) word_idx
-       return $ testBit word offset
+    do let (!word_idx, !offset) = convIdx mat r c
+       word <- unsafeRead (arr mat) word_idx
+       return $! testBit word offset
+{-# INLINE isBitSet #-}
 
-{-
--- |Internal debug function to print a matrix
-print_matrix :: BitMatrix -> IO ()
-print_matrix mat =
-    do let w = cols mat
-           h = rows mat
-       putStrLn $ (show w) ++ "x" ++ (show h) ++ " matrix"
-       bools <- sequence $ map sequence [ [ isBitSet mat r c | c <- [0..(w-1)] ] | r <- [0..(h-1)] ]
-       let xs = map (map (\b -> if b then 'x' else ' ')) bools
-       mapM_ print xs
--}
+-- |OR row starting at dstRowStart into row starting at targetRowStart
+orRowInto :: IOUArray Int Word64 -> Int -> Int -> Int -> IO ()
+orRowInto the_arr !targetRowStart !dstRowStart !wpr = go 0
+  where
+    go !n
+      | n >= wpr  = return ()
+      | otherwise = do
+          w2 <- unsafeRead the_arr (dstRowStart + n)
+          when (w2 /= 0) $ do
+              w1 <- unsafeRead the_arr (targetRowStart + n)
+              let !w' = w1 .|. w2
+              when (w' /= w1) $
+                  unsafeWrite the_arr (targetRowStart + n) w'
+          go (n + 1)
+{-# INLINE orRowInto #-}
 
 -- |Internal helper function to update the matrix with new paths
-updatePaths :: BitMatrix -- ^the boolean matrix
-            -> Word32    -- ^the index of the source node
-            -> Word32    -- ^the index of the target node
-            -> IO ()
-updatePaths mat src dst =
-    -- when adding a path, we must:
-    -- set the dst bit and OR-in the dst row to the src row (the paths from src to dst and all nodes reachable from dst)
-    -- set the dst bit and OR-in the dst row to all rows with the src bit set (the paths from nodes which reach src to dst and all nodes reachable from dst)
-    do let start_of_dst_row = dst * (words_per_row mat)
-           (dst_word_idx,dst_bit_offset0) = dst `quotRem` 32
-           dst_bit_offset = fromIntegral dst_bit_offset0
-           (src_word_idx,src_bit_offset0) = src `quotRem` 32
-           src_bit_offset = fromIntegral src_bit_offset0
+updatePaths :: BitMatrix -> Int -> Int -> IO ()
+updatePaths mat !src !dst =
+    do let !wpr = words_per_row mat
+           !numRows = rows mat
+           !start_of_dst_row = dst * wpr
+           !dst_word_idx = dst `shiftR` 6
+           !dst_bit_offset = dst .&. 63
+           !src_word_idx = src `shiftR` 6
+           !src_bit_offset = src .&. 63
            the_arr = arr mat
-           or_one_word :: Word32 -> Word32 -> IO ()
-           or_one_word sor n = do w1 <- readArray the_arr (sor + n)
-                                  w2 <- readArray the_arr (start_of_dst_row + n)
-                                  writeArray the_arr (sor + n) (w1 .|. w2)
-           or_one_row sor = mapM_ (or_one_word sor) [0..((words_per_row mat) - 1)]
-           update_row :: Bool -> Word32 -> IO ()
-           update_row force r = do let start_of_row = r * (words_per_row mat)
-                                   w0 <- readArray the_arr (start_of_row + src_word_idx)
-                                   when (force || (testBit w0 src_bit_offset)) $
-                                        do w <- readArray the_arr (start_of_row + dst_word_idx)
-                                           unless (testBit w dst_bit_offset) $
-                                                  do writeArray the_arr (start_of_row + dst_word_idx) (setBit w dst_bit_offset)
-                                                     or_one_row start_of_row
+           update_row :: Bool -> Int -> IO ()
+           update_row !force !r = do
+               let !start_of_row = r * wpr
+               ok <- if force
+                     then return True
+                     else do
+                         w0 <- unsafeRead the_arr (start_of_row + src_word_idx)
+                         return $! testBit w0 src_bit_offset
+               when ok $ do
+                   w <- unsafeRead the_arr (start_of_row + dst_word_idx)
+                   unless (testBit w dst_bit_offset) $ do
+                       unsafeWrite the_arr (start_of_row + dst_word_idx) (setBit w dst_bit_offset)
+                       orRowInto the_arr start_of_row start_of_dst_row wpr
+           loopRows !r
+             | r >= numRows = return ()
+             | r == src     = loopRows (r + 1)
+             | otherwise    = update_row False r >> loopRows (r + 1)
        update_row True src
-       sequence_ [ update_row False r | r <- [0..((rows mat)-1)], r /= src ]
+       loopRows 0
 
 -- |The GraphPathInfo records a map from node values to matrix
 -- indices, along with a matrix of paths between nodes.  If node "A"
@@ -100,35 +106,56 @@ updatePaths mat src dst =
 -- directed path from node "A" to node "B" in the graph.
 data GraphPathInfo a =
     GraphPathInfo { -- |map from nodes to matrix indices
-                    node_idx_map :: M.Map a Word32
+                    node_idx_map :: M.Map a Int
                     -- |packed boolean matrix of directed paths
                   , path_matrix  :: BitMatrix
                   }
 
 -- |Given a directed graph in a map-of-sets representation, computes
--- all of the directed paths and returns and a GraphPathInfo
+-- all of the directed paths and returns a GraphPathInfo.
+-- For DAGs (the common case), computes the full transitive closure in a single
+-- reverse-topological pass O((V + E) * V/64) instead of O(E * V^2/32).
 computeGraphPaths :: (Ord a) =>
                      M.Map a (S.Set a)    -- ^input graph (as a map-of-sets)
                   -> IO (GraphPathInfo a) -- ^resulting path graph summary
 computeGraphPaths g =
-    do -- build the node-to-index map
-       let idx_map = M.fromList (zip (M.keys g) [0..])
-           num_nodes = fromIntegral (M.size idx_map)
-           num_words = (num_nodes + 31) `quot` 32
-           arr_bound = if (num_nodes == 0) then 0 else (num_nodes*num_words-1)
-       the_arr <- newArray (0,arr_bound) 0
+    do let idx_map = M.fromList (zip (M.keys g) [0::Int ..])
+           !num_nodes = M.size idx_map
+           !num_words = (num_nodes + 63) `shiftR` 6
+           !arr_bound = if num_nodes == 0 then 0 else num_nodes * num_words - 1
+       the_arr <- newArray (0, arr_bound) 0
        let edge_list = [ (i1, i2)
-                       | (v,wset) <- M.toList g
-                       , let i1 = (M.!) idx_map v
+                       | (v, wset) <- M.toList g
+                       , let i1 = idx_map M.! v
                        , w <- S.toList wset
-                       , let i2 = (M.!) idx_map w
+                       , let i2 = idx_map M.! w
                        ]
            mat = BitMatrix { rows = num_nodes
                            , cols = num_nodes
                            , words_per_row = num_words
                            , arr = the_arr
                            }
-       mapM_ (uncurry (updatePaths mat)) edge_list
+       when (num_nodes > 0) $ do
+           let adj = G.buildG (0, num_nodes - 1) edge_list
+               sccs = map T.flatten (G.scc adj)
+               isDag = all (\c -> case c of
+                                    [u] -> u `notElem` (adj ! u)
+                                    _   -> False) sccs
+           if isDag
+             then
+               -- Data.Graph.scc returns sinks first (reverse topological order)
+               forM_ sccs $ \comp -> case comp of
+                 [u] -> do
+                     let !uRow = u * num_words
+                     forM_ (adj ! u) $ \v -> do
+                         let !vWordIdx = uRow + (v `shiftR` 6)
+                             !vBitOff  = v .&. 63
+                         w <- unsafeRead the_arr vWordIdx
+                         unsafeWrite the_arr vWordIdx (setBit w vBitOff)
+                         orRowInto the_arr uRow (v * num_words) num_words
+                 _ -> return ()
+             else
+               mapM_ (uncurry (updatePaths mat)) edge_list
        return $ GraphPathInfo idx_map mat
 
 -- |Test if a directed path exists from a source node to a destination node
@@ -138,9 +165,7 @@ hasPath :: (Ord a) =>
         -> a               -- ^the destination node
         -> IO Bool         -- ^result is True when a directed path exists from source to destination
 hasPath g src dst =
-    -- testing for the existence of a directed path simply involves
-    -- checking if the bit at [src,dst] is set in the path matrix
-    isBitSet (path_matrix g) ((M.!) (node_idx_map g) src) ((M.!) (node_idx_map g) dst)
+    isBitSet (path_matrix g) (node_idx_map g M.! src) (node_idx_map g M.! dst)
 
 -- |Update the graph path summary information with the existence of a
 -- new path, including all paths implied by the combinations of the
@@ -151,17 +176,16 @@ addPath :: (Ord a) =>
         -> a               -- ^the destination node
         -> IO ()
 addPath g src dst =
-    do let src_idx = (M.!) (node_idx_map g) src
-           dst_idx = (M.!) (node_idx_map g) dst
-       updatePaths (path_matrix g) src_idx dst_idx
+    updatePaths (path_matrix g) (node_idx_map g M.! src) (node_idx_map g M.! dst)
 
 -- |Test for the absence of any cyclic paths in the graph
 isAcyclic :: GraphPathInfo a -- ^graph path summary
           -> IO Bool         -- ^result is True when there are no cyclic paths in the graph
 isAcyclic g =
-    -- if there is a cycle in the graph, then some bit along the
-    -- diagonal from (0,0) must be set, indicating a node has a
-    -- directed path back to itself
-    do let num_nodes = fromIntegral (M.size (node_idx_map g))
-       cycles <- mapM (uncurry (isBitSet (path_matrix g))) [(idx,idx) | idx <- [0..(num_nodes - 1)]]
-       return $ not (or cycles)
+    do let !num_nodes = M.size (node_idx_map g)
+           go !idx
+             | idx >= num_nodes = return True
+             | otherwise = do
+                 cyc <- isBitSet (path_matrix g) idx idx
+                 if cyc then return False else go (idx + 1)
+       go 0
