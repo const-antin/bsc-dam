@@ -9,7 +9,7 @@ module IExpandUtils(
         HExpr, HeapData(..), HClock, HReset, HInout, HStateVar, HRules, HWireSet, HDef, HRule, HEFace,
         runG, G, GOutput(..),
         errG, errsG, deferErrors, eWarning, eWarnings, getElabProgressContext,
-        eNoNF, addRules,
+        eNoNF, addRules, uniquifyNewRules,
         pushTopModuleSchedNameScope, pushModuleSchedNameScope,
         popModuleSchedNameScope,
         pushRuleSchedNameScope, popRuleSchedNameScope,
@@ -25,6 +25,7 @@ module IExpandUtils(
         getBNotCache, updBNotCache,
         getTypeNormalizer, getTypeNormalizerC, fullTypeNormalizer, mergeATFCache,
         instFunType,
+        isStateVarTypesChecked, markStateVarTypesChecked,
         getNewRuleSuffix, updNewRuleSuffix,
         mapPExprPosition,
         chkClockDomain, chkResetDomain, fixupActionWireSet,
@@ -515,7 +516,9 @@ data GStateRO = GStateRO {
         heapWiresRef :: !(IORef (IM.IntMap HWireSet)),
         heapBNotsRef :: !(IORef (IM.IntMap HExpr)),
         heapCanLiftRef :: !(IORef (IM.IntMap Bool)),
-        defCacheRef :: !(IORef (M.Map Id HExpr))
+        defCacheRef :: !(IORef (M.Map Id HExpr)),
+        checkedStateTypesRef :: !(IORef (S.Set (IType, [[IType]]))),
+        atfMissCacheRef :: !(IORef IATFCache)
         }
 
 -- full evaluator state
@@ -620,6 +623,8 @@ initGState errh flags symt alldefs atf_cache defId is_noinlined_func pps = do
     hbR     <- newIORef IM.empty
     hclR    <- newIORef IM.empty
     dcR     <- newIORef M.empty
+    cstR    <- newIORef S.empty
+    amcR    <- newIORef M.empty
     let gsro = GStateRO { errHandle = errh,
                           symtab = symt,
                           checkMaxStep = redStepsMaxIntervals flags /= 0,
@@ -633,7 +638,9 @@ initGState errh flags symt alldefs atf_cache defId is_noinlined_func pps = do
                           heapWiresRef = hwR,
                           heapBNotsRef = hbR,
                           heapCanLiftRef = hclR,
-                          defCacheRef = dcR
+                          defCacheRef = dcR,
+                          checkedStateTypesRef = cstR,
+                          atfMissCacheRef = amcR
                         }
         gs = GState { stateNo = 0,
                       stateNameMap = M.empty,
@@ -2535,13 +2542,22 @@ addHeapCell tag cell = do
   when doTraceHeapAlloc $ traceM("addHeapCell(" ++ show p ++ "): " ++ tag ++ "\n")
   return (p, HeapData ref)
 
+-- Force the spine of an IType so no thunk can retain an expression,
+-- without re-traversing immutable TISort/SInterface method lists inside ITCon.
+forceIType :: IType -> ()
+forceIType (ITAp a b)       = forceIType a `seq` forceIType b
+forceIType (ITForAll _ _ t) = forceIType t
+forceIType (ITCon _ _ _)    = ()
+forceIType (ITNum !_)       = ()
+forceIType (ITStr !_)       = ()
+forceIType (ITVar !_)       = ()
+
 -- Construct an "IRefT" expression referring to a heap cell.
--- The deepseq forces the type and position in the IRefT so that
--- they will not be thunks holding references to the original expression.
+-- Forces the type spine and position set so they cannot retain thunks
+-- referencing the original expression, without walking TISort/SInterface.
+{-# INLINE mkIRefT #-}
 mkIRefT :: IType -> HeapPointer -> S.Set Position -> HeapData -> HExpr
-mkIRefT t p poss r =
-  let result = IRefT t p poss r
-  in  deepseq result result
+mkIRefT t !p !poss !r = forceIType t `seq` IRefT t p poss r
 
 addHeapUnev :: String -> IType -> HExpr -> Maybe Id -> G HExpr
 addHeapUnev tag t e cell_name_orig = do
@@ -2549,7 +2565,8 @@ addHeapUnev tag t e cell_name_orig = do
  let newcell = (HUnev { hc_hexpr = e, hc_name = cell_name })
  (p, r) <- addHeapCell tag newcell
  -- trace_hcell p e
- let poss = S.singleton $ getIExprPosition e
+ let !pos = getIExprPosition e
+ let !poss = S.singleton pos
  let result = mkIRefT t p poss r
  when doTraceHeap $ traceM ("addHeapUnev " ++ ppString cell_name ++ " [" ++
                             prPositionConcise (getPosition cell_name) ++ "] " ++
@@ -2562,7 +2579,8 @@ addHeapWHNF tag t pe@(P _ e) cell_name_orig = do
   cell_name <- improveCellName e cell_name_orig
   let newcell = (HWHNF { hc_pexpr = pe, hc_name = cell_name })
   (p, r) <- addHeapCell tag newcell
-  let poss = S.singleton $ getIExprPosition e
+  let !pos = getIExprPosition e
+  let !poss = S.singleton pos
   let result = mkIRefT t p poss r
   when doTraceHeap $ traceM ("addHeapWHNF " ++ ppString cell_name ++ " [" ++
                              prPositionConcise (getPosition cell_name) ++ "] " ++
@@ -2595,7 +2613,8 @@ addHeapPred tag e = do
       ws = wsEmpty     -- no wire set
   let newcell = (HNF { hc_pexpr = pe, hc_wire_set = ws, hc_name = Nothing })
   (p, r) <- addHeapCell tag newcell
-  let poss = S.singleton $ getIExprPosition e
+  let !pos = getIExprPosition e
+  let !poss = S.singleton pos
   let result = mkIRefT t p poss r
   when doTraceHeap $ traceM ("addHeapPred " ++ ppReadable (result,e))
   return result
@@ -2658,13 +2677,65 @@ fullTypeNormalizer flags symt cache (ITAp f a) = changed2 normITAp f a f' a'
 
 getTypeNormalizerC :: G (IType -> Changed IType)
 getTypeNormalizerC = do
-  flags <- getFlags
-  symt <- getSymTab
-  cache <- getATFCache
-  return $ fullTypeNormalizer flags symt cache
+  s <- get
+  let gsro = ro s
+  return $ fullTypeNormalizerCached (flags gsro) (symtab gsro) (atfCache s) (atfMissCacheRef gsro)
+
+fullTypeNormalizerCached :: Flags -> SymTab -> IATFCache -> IORef IATFCache -> IType -> Changed IType
+fullTypeNormalizerCached _ _ _ _ (ITCon _ _ _) = Unchanged
+fullTypeNormalizerCached _ _ _ _ (ITNum _)     = Unchanged
+fullTypeNormalizerCached _ _ _ _ (ITStr _)     = Unchanged
+fullTypeNormalizerCached _ _ _ _ (ITVar _)     = Unchanged
+fullTypeNormalizerCached flags symt cache missRef (ITForAll i k t) = changed1 (ITForAll i k) t'
+  where t' = fullTypeNormalizerCached flags symt cache missRef t
+fullTypeNormalizerCached flags symt cache missRef t@(ITAp _ _)
+    | (f@(ITCon atfId _ (TIatf { atf_param_idxs = pIdxs })), as) <- splitITAp t
+    , length as == length pIdxs
+    , as' <- map (changedOrId $ fullTypeNormalizerCached flags symt cache missRef) as
+    , all canNorm as'
+    = Changed $ case M.lookup (atfId, as') cache of
+        Just result ->
+          tracep doTraceATFCache
+            ("fullTypeNormalizer - ATF cache hit: " ++ ppReadable (atfId, as') ++
+             " -> " ++ ppReadable result)
+            result
+        Nothing -> unsafePerformIO $ do
+          mm <- readIORef missRef
+          case M.lookup (atfId, as') mm of
+            Just result -> return result
+            Nothing -> do
+              let !res = normTFun $ foldl ITAp f as'
+              modifyIORef' missRef (M.insert (atfId, as') res)
+              return res
+  where canNorm (ITVar _)        = False
+        canNorm (ITForAll _ _ _) = False
+        canNorm (ITAp f a)       = canNorm f && canNorm a
+        canNorm _                = True
+        normTFun ty =
+          let t' = tracep doTraceATFCacheMiss
+                     ("fullTypeNormalizer - ATF cache miss: " ++ ppReadable ty)
+                     (iConvT flags symt $ iToCT ty)
+          in case splitITAp t' of
+               ((ITCon _ _ (TIatf {})), _) -> internalError $
+                    "fullTypeNormalizer - unsimplified: " ++ ppReadable (ty,t')
+               _ -> t'
+fullTypeNormalizerCached flags symt cache missRef (ITAp f a) = changed2 normITAp f a f' a'
+  where f' = fullTypeNormalizerCached flags symt cache missRef f
+        a' = fullTypeNormalizerCached flags symt cache missRef a
 
 getTypeNormalizer :: G (IType -> IType)
 getTypeNormalizer = fmap changedOrId getTypeNormalizerC
+
+isStateVarTypesChecked :: IType -> [[IType]] -> G Bool
+isStateVarTypesChecked t tss = do
+  ref <- gets (checkedStateTypesRef . ro)
+  s <- liftIO (readIORef ref)
+  return $ S.member (t, tss) s
+
+markStateVarTypesChecked :: IType -> [[IType]] -> G ()
+markStateVarTypesChecked t tss = do
+  ref <- gets (checkedStateTypesRef . ro)
+  liftIO $ modifyIORef' ref (S.insert (t, tss))
 
 -- We assume the function type was normalized so it only needs
 -- additional normalization if there are type arguments
@@ -2713,11 +2784,6 @@ getFlags = do s <- get
 getErrHandle :: G ErrorHandle
 getErrHandle = do s <- get
                   return (errHandle (ro s))
-
-{-# INLINE getATFCache #-}
-getATFCache :: G IATFCache
-getATFCache = do s <- get
-                 return (atfCache s)
 
 mergeATFCache :: IATFCache -> G ()
 mergeATFCache new_entries =
