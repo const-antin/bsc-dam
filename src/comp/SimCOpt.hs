@@ -16,7 +16,7 @@ import ParUtil(parMapNF)
 
 import Data.Maybe(maybeToList)
 import Data.Either(partitionEithers)
-import Data.List(find, intercalate, sortOn, partition)
+import Data.List(find, intercalate, sortOn, partition, foldl')
 import Data.List.Split(split, condense, oneOf)
 import qualified Data.Map as M
 import qualified Data.Set as S
@@ -25,11 +25,11 @@ import PPrint
 
 -- import Debug.Trace
 
-simCOpt :: Flags -> InstModMap ->
+simCOpt :: Bool -> Flags -> InstModMap ->
            ([SimCCBlock], [SimCCSched], [SimCCClockGroup], SimCCGateInfo) ->
            ([SimCCBlock], [SimCCSched], [SimCCClockGroup], SimCCGateInfo)
-simCOpt flags instmodmap (blocks, scheds, clk_groups, gate_info) =
-  let (blocks1,scheds1) = moveDefsOntoStack flags instmodmap (blocks,scheds)
+simCOpt noVcd flags instmodmap (blocks, scheds, clk_groups, gate_info) =
+  let (blocks1,scheds1) = moveDefsOntoStack noVcd flags instmodmap (blocks,scheds)
       blocks2           = parMapNF (mapBlockFns removeUnusedLocals) blocks1
       scheds2           = map (mapSchedFns removeUnusedLocals) scheds1
   in (blocks2, scheds2, clk_groups, gate_info)
@@ -90,6 +90,62 @@ getFnRefs is_sched fn = concatMap (helper (sf_name fn, is_sched)) (sf_body fn)
             fl `readsIds` (aVars e)
 
 
+-- Single-pass definite-assignment analysis over a function body:
+-- returns the subset of `cands` that may be read before being unconditionally
+-- written along any execution path in `stmts`. Any candidate NOT in the
+-- returned set is strictly written-before-read in this function and therefore
+-- carries zero state across function invocations.
+collectReadBeforeWrite :: S.Set AId -> [SimCCFnStmt] -> S.Set AId
+collectReadBeforeWrite cands stmts
+  | S.null cands = S.empty
+  | otherwise    = snd (goStmts S.empty S.empty stmts)
+  where
+    checkReads assigned bad vs =
+      foldl' (\b v -> if S.member v cands && S.notMember v assigned
+                      then S.insert v b
+                      else b) bad vs
+
+    goStmts assigned bad [] = (assigned, bad)
+    goStmts assigned bad (s:ss) =
+      let (assigned', bad') = goStmt assigned bad s
+      in goStmts assigned' bad' ss
+
+    goStmt assigned bad (SFSDef _ (_, i) Nothing) =
+      (if S.member i cands then S.insert i assigned else assigned, bad)
+    goStmt assigned bad (SFSDef _ (_, i) (Just e)) =
+      let bad' = checkReads assigned bad (aVars e)
+          assigned' = if S.member i cands then S.insert i assigned else assigned
+      in (assigned', bad')
+    goStmt assigned bad (SFSAssign _ i e) =
+      let bad' = checkReads assigned bad (aVars e)
+          assigned' = if S.member i cands then S.insert i assigned else assigned
+      in (assigned', bad')
+    goStmt assigned bad (SFSAction act) =
+      (assigned, checkReads assigned bad (aVars act))
+    goStmt assigned bad (SFSAssignAction _ i act _) =
+      let bad' = checkReads assigned bad (aVars act)
+          assigned' = if S.member i cands then S.insert i assigned else assigned
+      in (assigned', bad')
+    goStmt assigned bad (SFSRuleExec _) = (assigned, bad)
+    goStmt assigned bad (SFSCond cond ts fs) =
+      let bad0 = checkReads assigned bad (aVars cond)
+          (assT, badT) = goStmts assigned bad0 ts
+          (assF, badF) = goStmts assigned bad0 fs
+          assigned' = S.union assigned (S.intersection assT assF)
+      in (assigned', S.union badT badF)
+    goStmt assigned bad (SFSMethodCall _ _ args) =
+      (assigned, checkReads assigned bad (concatMap aVars args))
+    goStmt assigned bad (SFSFunctionCall _ _ args) =
+      (assigned, checkReads assigned bad (concatMap aVars args))
+    goStmt assigned bad (SFSResets rs) =
+      let (_, bad') = goStmts assigned bad rs
+      in (assigned, bad')
+    goStmt assigned bad (SFSReturn Nothing) = (assigned, bad)
+    goStmt assigned bad (SFSReturn (Just e)) =
+      (assigned, checkReads assigned bad (aVars e))
+    goStmt assigned bad (SFSOutputReset _ e) =
+      (assigned, checkReads assigned bad (aVars e))
+
 -- ---------------------
 -- Optimization that analyzes def usage and moves defs
 -- to be stack-local in the schedule function or block SimCCFns.
@@ -97,9 +153,9 @@ getFnRefs is_sched fn = concatMap (helper (sf_name fn, is_sched)) (sf_body fn)
 -- optimizations and reduces memory traffic, VCD size, etc. by not
 -- storing unneeded temporaries.  This will also remove entirely any
 -- defs which are defined but not used anywhere.
-moveDefsOntoStack :: Flags -> InstModMap -> ([SimCCBlock],[SimCCSched]) ->
+moveDefsOntoStack :: Bool -> Flags -> InstModMap -> ([SimCCBlock],[SimCCSched]) ->
                      ([SimCCBlock],[SimCCSched])
-moveDefsOntoStack flags instmodmap (blocks,scheds) =
+moveDefsOntoStack noVcd flags instmodmap (blocks,scheds) =
   let -- Map from (parent SBId, child instance name) -> child SBId
       -- so qualified references inside modular step_seg_* / step_reset_en
       -- functions are attributed to the descendant SimCCBlock that owns them.
@@ -203,11 +259,11 @@ moveDefsOntoStack flags instmodmap (blocks,scheds) =
                                  Nothing   -> False
               -- don't move AV task defs
               exprOkToMove = S.notMember (sbid,aid) atask_set
-              -- only move CF or WF if -keep-fires is not set
-              cfwfOkToMove = not ((isFire aid) && (keepFires flags))
-              -- only move ports if -keep-fires is not set
+              -- only move CF or WF if -keep-fires is not set (or BSC_NO_VCD=1)
+              cfwfOkToMove = noVcd || not ((isFire aid) && (keepFires flags))
+              -- only move ports if -keep-fires is not set (or BSC_NO_VCD=1)
               isPort = (sbid,aid) `S.member` port_set
-              portOkToMove = not (isPort && (keepFires flags))
+              portOkToMove = noVcd || not (isPort && (keepFires flags))
               -- do not move ports if this is the top module of a SystemC model
               isTopSysC = (genSysC flags) && (top_sbid == (Just sbid))
               syscOkToMove = not (isPort && isTopSysC)
@@ -222,17 +278,51 @@ moveDefsOntoStack flags instmodmap (blocks,scheds) =
                  , notCrossBlock
                  ]
 
-      -- determine which defs we want to move into each function
-      move_map = M.fromListWith (++) [ (dest, [(sbid,aid)])
-                                     | ((sbid, aid), DF ws rs) <- M.toList all_defs
-                                     , let fs = ws `S.union` rs
-                                     , (S.size fs) == 1
-                                     , let (fn,is_schedule) = S.findMin fs
-                                     , shouldMove (sbid,aid)
-                                     , let dest = if is_schedule
-                                                  then (Nothing,fn)
-                                                  else (Just sbid,fn)
-                                     ]
+      -- determine which defs we want to move into each function:
+      -- 1) single-function defs (existing rule)
+      single_moves = [ (dest, [(sbid,aid)])
+                     | ((sbid, aid), DF ws rs) <- M.toList all_defs
+                     , let fs = ws `S.union` rs
+                     , (S.size fs) == 1
+                     , let (fn,is_schedule) = S.findMin fs
+                     , shouldMove (sbid,aid)
+                     , let dest = if is_schedule
+                                  then (Nothing,fn)
+                                  else (Just sbid,fn)
+                     ]
+      -- 2) multi-function non-port defs within a single block where EVERY
+      --    referencing function unconditionally writes the def before reading it
+      --    (zero cross-function state carried; shrinks sizeof(MOD_*) and enables
+      --    full registerization).
+      multi_cands_by_blk =
+        M.fromListWith (++)
+          [ (sbid, [(aid, S.toList fs)])
+          | ((sbid, aid), DF ws rs) <- M.toList all_defs
+          , let fs = ws `S.union` rs
+          , S.size fs > 1
+          , all (not . snd) (S.toList fs)
+          , S.notMember (sbid, aid) port_set
+          , shouldMove (sbid, aid)
+          ]
+      multi_moves_per_blk =
+        parMapNF (\b ->
+          let sbid = sb_id b
+          in case M.lookup sbid multi_cands_by_blk of
+               Nothing -> []
+               Just cands ->
+                 let candSet = S.fromList (map fst cands)
+                     fns = (get_rule_fns b) ++ (get_method_fns b) ++ (sb_resets b)
+                     fnMap = M.fromList [ (sf_name f, f) | f <- fns ]
+                     refFnNames = S.toList $ S.fromList [ fnm | (_, flocs) <- cands, (fnm, _) <- flocs ]
+                     badSet = S.unions [ collectReadBeforeWrite candSet (sf_body f)
+                                       | fnm <- refFnNames
+                                       , Just f <- [M.lookup fnm fnMap] ]
+                 in [ ((Just sbid, fnm), [(sbid, aid)])
+                    | (aid, flocs) <- cands
+                    , S.notMember aid badSet
+                    , (fnm, _) <- flocs ]
+        ) sorted_blocks
+      move_map = M.fromListWith (++) (single_moves ++ concat multi_moves_per_blk)
       moved_defs = M.fromListWith S.union [ (sbid, S.singleton aid)
                                           | els <- M.elems move_map
                                           , (sbid, aid) <- els

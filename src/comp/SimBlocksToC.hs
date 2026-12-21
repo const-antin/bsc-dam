@@ -50,13 +50,13 @@ ordNub = go S.empty
 -- Create many .cxx and .h files from the entire list of SimCCBlocks
 -- and SimCCScheds.  The blocks are grouped by module, the schedules
 -- cut across all modules.
-simBlocksToC :: Flags -> TimeInfo -> SBId ->
+simBlocksToC :: Bool -> Flags -> TimeInfo -> SBId ->
                 (Maybe String) -> (Maybe String) ->
                 SBMap -> ForeignFuncMap ->
                 [String] -> [SimCCBlock] -> [SimCCSched] ->
                 [SimCCClockGroup] -> SimCCGateInfo ->
                 (String -> BB.Builder -> IO String) -> IO [String]
-simBlocksToC flags time top_block def_clk def_rst
+simBlocksToC noVcd flags time top_block def_clk def_rst
              sb_map ff_map reused mod_blocks scheds
              clk_groups gate_info writeFileC = do
     let sub_id_set = S.fromList [ i | sb <- M.elems sb_map, (i, _, _) <- sb_state sb ]
@@ -114,8 +114,8 @@ simBlocksToC flags time top_block def_clk def_rst
         (clk_prop_map, covered_clk_insts) =
             computeHierarchicalSetClk sb_map top_block clk_groups
 
-    let cvtModBlock = convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map clk_prop_map reused_set top_block writeFileC
-        cvtSched = convertSchedules flags time top_block def_clk def_rst sb_map ff_map
+    let cvtModBlock = convertModuleBlock noVcd flags sb_map ff_map clk_map wdef_mod_map clk_prop_map reused_set top_block writeFileC
+        cvtSched = convertSchedules noVcd flags time top_block def_clk def_rst sb_map ff_map
                                     wdef_inst_map covered_clk_insts scheds clk_groups gate_info writeFileC
         sbWeight sb = length (get_rule_fns sb) + length (get_method_fns sb) +
                       length (sb_publicDefs sb) + length (sb_privateDefs sb) +
@@ -318,14 +318,14 @@ packBuckets k items
 -- Convert the block for a module into .cxx and .h files
 -- (automatically splitting large modules into balanced <mod>_part_<i>.cxx
 -- translation units for parallel C++ compilation and parallel codegen).
-convertModuleBlock :: Flags -> SBMap -> ForeignFuncMap ->
+convertModuleBlock :: Bool -> Flags -> SBMap -> ForeignFuncMap ->
                        M.Map SBId (M.Map (Bool,AId) ClockDomain) ->
                        M.Map SBId (S.Set AId) ->
                        M.Map SBId (M.Map ClockDomain [(AId, ClockDomain)]) ->
                        S.Set String -> SBId ->
                        (String -> BB.Builder -> IO String)-> SimCCBlock ->
                        IO [String]
-convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map clk_prop_map reused_set top_blk writeFileC sb = do
+convertModuleBlock noVcd flags sb_map ff_map clk_map wdef_mod_map clk_prop_map reused_set top_blk writeFileC sb = do
     let name = sb_name sb
     if (S.member name reused_set)
       then return [] -- don't generate any files for reused blocks
@@ -337,9 +337,9 @@ convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map clk_prop_map reused_
             wdef_inst_map = if S.null wide_defs then M.empty else M.singleton "" wide_defs
             is_top = (sb_id sb) == top_blk
             include_ids = ordNub (map (\(id,_,_)->id) (sb_state sb))
-            class_decl = simCCBlockToClassDeclaration sb_map sb
+            class_decl = simCCBlockToClassDeclaration noVcd sb_map sb
             (coreConv, splitItems) =
-                simCCBlockToClassDefinitionSplit sb_map wdef_mod_map clk_prop_dom_map dom_map sb
+                simCCBlockToClassDefinitionSplit noVcd sb_map wdef_mod_map clk_prop_dom_map dom_map sb
             totalWeight = sum (map fst splitItems)
             numParts =
               case mSplitEnv >>= readMaybe of
@@ -351,7 +351,7 @@ convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map clk_prop_map reused_
           then do
             let uses_foreign_fn = blockCallsForeignFn sb
                 (method_defs, state) =
-                    runState (simCCBlockToClassDefinition sb_map wdef_mod_map clk_prop_dom_map dom_map sb)
+                    runState (simCCBlockToClassDefinition noVcd sb_map wdef_mod_map clk_prop_dom_map dom_map sb)
                              (initialState ff_map wdef_inst_map (unSpecTo flags))
                 lit_defs = mkLiteralDecls (literals state)
                 str_defs = mkStringDecls (M.toList (str_map state))
@@ -396,13 +396,13 @@ convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map clk_prop_map reused_
             return $ base_names ++ part_names
 
 -- Convert the schedule and reset functions into .cxx and .h files
-convertSchedules :: Flags -> TimeInfo -> SBId ->
+convertSchedules :: Bool -> Flags -> TimeInfo -> SBId ->
                     (Maybe String) -> (Maybe String) ->
                     SBMap -> ForeignFuncMap -> M.Map String (S.Set AId) ->
                     S.Set (String, ClockDomain) ->
                     [SimCCSched] -> [SimCCClockGroup] -> SimCCGateInfo ->
                     (String -> BB.Builder -> IO String) -> IO [String]
-convertSchedules flags creation_time top_id def_clk def_rst sb_map ff_map
+convertSchedules noVcd flags creation_time top_id def_clk def_rst sb_map ff_map
                  wdef_map covered_clk_insts scheds clk_groups gate_info writeFileC = do
     mSplitEnv <- lookupEnv "BSC_SPLIT_MODEL_PARTS"
     let (explicitParts, splitThreshold) =
@@ -737,22 +737,26 @@ convertSchedules flags creation_time top_id def_clk def_rst sb_map ff_map
         dump_methods  = [ comment "State dumping function" state_dump_def ]
 
         -- function for dumping VCDs
-        top_backing    = [mkBacking top_blk]
+        top_backing    = if noVcd then [] else [mkBacking top_blk]
         dump_type      = (userType "tVCDDumpType") (mkVar "dt")
         vcd_depth      = (var "vcd_depth") `cCall` [ var "sim_hdl" ]
         vcd_hdr_proto  = function void (mkScopedVar "dump_VCD_defs") []
-        vcd_hdr_def    = define vcd_hdr_proto
-                                (block [ mkDumpCall top_blk "dump_VCD_defs"
-                                                    [ vcd_depth ]])
+        vcd_hdr_def    = if noVcd
+                         then define vcd_hdr_proto (block [])
+                         else define vcd_hdr_proto
+                                     (block [ mkDumpCall top_blk "dump_VCD_defs"
+                                                         [ vcd_depth ]])
         backing_fn sb  = (var ((sb_name sb) ++ "_backing")) `cCall` [ var "sim_hdl" ]
         vcd_proto      = function void (mkScopedVar "dump_VCD") [ dump_type ]
-        vcd_def        = define vcd_proto
-                                (block [ mkDumpCall top_blk "dump_VCD"
-                                                    [ var "dt"
-                                                    , vcd_depth
-                                                    , backing_fn top_blk
-                                                    ]
-                                       ])
+        vcd_def        = if noVcd
+                         then define vcd_proto (block [])
+                         else define vcd_proto
+                                     (block [ mkDumpCall top_blk "dump_VCD"
+                                                         [ var "dt"
+                                                         , vcd_depth
+                                                         , backing_fn top_blk
+                                                         ]
+                                            ])
         vcd_methods = [ comment "VCD dumping functions" (blankLines 0) ] ++
                       top_backing ++ [ vcd_hdr_def, vcd_def ]
 
