@@ -12,13 +12,15 @@ import System.IO(hFlush, stdout, hPutStr, stderr, hGetContents, hClose, hSetBuff
 import System.IO.Error(ioeGetErrorString)
 import System.IO(hSetEncoding, utf8)
 import System.Posix.Files(fileMode,  unionFileModes, ownerExecuteMode, groupExecuteMode, setFileMode, getFileStatus, fileAccess)
-import System.Directory(getDirectoryContents, doesFileExist, getCurrentDirectory, findExecutable, getFileSize)
+import System.Directory(getDirectoryContents, doesFileExist, getCurrentDirectory, findExecutable, getFileSize, getModificationTime)
 import System.Time(getClockTime, ClockTime(TOD)) -- XXX: from old-time package
 import Data.Char(isSpace, toLower, ord)
 import Data.List(intersect, nub, partition, intersperse, sort,
             isPrefixOf, isSuffixOf, isInfixOf, unzip5, intercalate, foldl')
+import Data.Time.Clock(UTCTime)
 import Data.Time.Clock.POSIX(getPOSIXTime)
-import Data.Maybe(isJust, isNothing)
+import Data.Maybe(isJust, isNothing, catMaybes, fromMaybe)
+import Data.Either(partitionEithers)
 import Numeric(showOct)
 
 import Control.Monad(when, unless, filterM, liftM, foldM)
@@ -149,7 +151,7 @@ import SimCOpt(simCOpt)
 import SimBlocksToC(simBlocksToC, simCOptAndBlocksToC)
 import CCSyntax(renderCCFragment)
 import SystemCWrapper(checkSystemCIfc, wrapSystemC)
-import SimFileUtils(analyzeBluesimDependencies)
+import SimFileUtils(analyzeBluesimDependencies, findReusedObjFiles)
 import Verilog(VProgram(..), vGetMainModName, getVeriInsts)
 import Depend
 import ParUtil(getParProcessWorkers, enableParCapabilities)
@@ -1527,10 +1529,9 @@ genModuleC errh flags dumpnames time0 toplevel abis =
 
        let names = core_names ++ sysc_names
 
-       reused_names <- mapM (\s -> do let cxx = mkObjName Nothing "" s
-                                      n <- mkEncodedName cxx
-                                      return $ getRelativeFilePath n)
-                            reused
+       reused_names <- fmap concat $ mapM (\s -> do
+           objs <- findReusedObjFiles flags s
+           return (map getRelativeFilePath objs)) reused
 
        -- XXX return the headers separate from the files which need to be
        -- XXX compiled
@@ -1577,7 +1578,7 @@ simLink errh flags toplevel afilenames cfilenames = do
 
     -- XXX in the absence of genModuleC returning separate lists of header
     -- XXX files and actual C files to be compiled, partition them here
-    let ({-hfiles-}_, gen_cfiles) = partition (hasDotSuf hSuffix) to_compile
+    let (hfiles, gen_cfiles_all) = partition (hasDotSuf hSuffix) to_compile
     let (user_cfiles, user_ofiles) =
             partition (\f -> hasDotSuf cSuffix f   ||
                              hasDotSuf cxxSuffix f ||
@@ -1586,10 +1587,52 @@ simLink errh flags toplevel afilenames cfilenames = do
                       )
                       cfilenames_unique
 
+    -- Content-hashed incremental C++ object reuse: writeFileCBuilder preserves the
+    -- mtime of byte-identical .h/.cxx files. If the C++ compile flags stamp matches
+    -- and an existing .o is newer than both its .cxx and all generated .h files,
+    -- reuse the .o directly without invoking clang++/g++!
+    (inc_reused_ofiles, gen_cfiles, updateCxxStamp) <- do
+        hotOpt <- fmap (== Just "1") (lookupEnv "BSC_SIM_OPT_HOT")
+        let stampVal = show (cxxFlags flags, hotOpt, genSysC flags, bscVersionStr True)
+            stampDir = fromMaybe "." (cdir flags)
+            stampFile = stampDir ++ "/.bsc_cxx_flags"
+            getMTime p = do
+                m <- CE.try (getModificationTime p) :: IO (Either CE.IOException UTCTime)
+                return $ case m of { Right t -> Just t; Left _ -> Nothing }
+        mOldStamp <- CE.try (readFile stampFile) :: IO (Either CE.IOException String)
+        let stampMatches = case mOldStamp of
+                             Right s -> s == stampVal
+                             Left _  -> False
+        hTimes <- mapM getMTime hfiles
+        let validHTimes = catMaybes hTimes
+            maxHTime = if null validHTimes then Nothing else Just (maximum validHTimes)
+        if not stampMatches || null gen_cfiles_all
+          then return ([], gen_cfiles_all,
+                       unless (null gen_cfiles_all) $
+                         CE.catch (writeFile stampFile stampVal)
+                                  ((\_ -> return ()) :: CE.IOException -> IO ()))
+          else do
+            let checkOne cfile = do
+                  let ofile = mkObjName Nothing "" (dropSuf cfile)
+                  mCT <- getMTime cfile
+                  mOT <- getMTime ofile
+                  case (mCT, mOT) of
+                    (Just ct, Just ot)
+                      | ot >= ct && maybe True (ot >=) maxHTime ->
+                          return (Left ofile)
+                    _ -> return (Right cfile)
+            checked <- mapM checkOne gen_cfiles_all
+            let (reusedO, staleC) = partitionEithers checked
+            return (reusedO, staleC, return ())
+
+    ofiles_inc_reused <- mapM (reuseBluesimCFile flags) inc_reused_ofiles
+
     start flags DFbluesimcompile
     let jobs = parallelSimLink flags
     (gen_ofiles, compiled_user_ofiles) <-
-        if (jobs > 1)
+        if null gen_cfiles && null user_cfiles
+        then return ([], [])
+        else if (jobs > 1)
         then do
           compileParallelCFiles errh flags False
               toplevel gen_cfiles user_cfiles
@@ -1601,7 +1644,8 @@ simLink errh flags toplevel afilenames cfilenames = do
           t <- timestampStr flags "compile user-provided C/C++ files" t
 
           return (ofiles0, ofiles1)
-    let ofiles = gen_ofiles ++
+    updateCxxStamp
+    let ofiles = gen_ofiles ++ ofiles_inc_reused ++
                  user_ofiles ++ compiled_user_ofiles ++
                  ofiles_reused
     t <- dump errh flags t_before_compilations DFbluesimcompile dumpnames

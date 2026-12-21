@@ -431,9 +431,12 @@ optSimCCScheds env all_sched_moves scheds =
                     else let lookupQids sbid aid =
                                M.findWithDefault S.empty aid
                                  (M.findWithDefault M.empty sbid sqids_by_blk)
+                             sorted_defs = sortOn (\(_, (_, q)) -> (getIdQualString q, getIdBaseString q))
+                                           [ (isPort, (ty, qual_id))
+                                           | (sbid, aid, ty, isPort) <- moves
+                                           , qual_id <- S.toList (lookupQids sbid aid) ]
                              new_defs = [ SFSDef isPort (ty, qual_id) Nothing
-                                        | (sbid, aid, ty, isPort) <- moves
-                                        , qual_id <- S.toList (lookupQids sbid aid) ]
+                                        | (isPort, (ty, qual_id)) <- sorted_defs ]
                              idmap = M.fromList [ (qual_id, inline qual_id)
                                                 | (sbid, aid, _, _) <- moves
                                                 , qual_id <- S.toList (lookupQids sbid aid) ]

@@ -2,7 +2,7 @@
 module SimExpand ( simExpand, simExpandSched, simCheckPackage ) where
 
 import Data.Maybe (isNothing, isJust, catMaybes, mapMaybe, maybeToList)
-import Data.List (partition, nub, sort, sortBy, delete, foldl')
+import Data.List (partition, nub, sort, sortBy, sortOn, delete, foldl')
 import Data.Ord (Down(..))
 import qualified Data.Array as A
 import Control.Monad (when, guard, msum, foldM {-, mapM_ -})
@@ -434,7 +434,15 @@ flattenCombSchedGraph csi =
       intToNodes :: A.Array Int SchedNode
       intToNodes = A.listArray (0, num_nodes - 1) sorted_nodes
       getNode i  = intToNodes A.! i
-      sched_graph_int = [ (getInt k, map getInt vs) | (k, vs) <- sched_graph ]
+      sched_graph_int =
+          let indexed = zip [(0 :: Int)..] sched_graph
+          in if num_nodes < 2048
+             then [ (i, map getInt vs) | (i, (_, vs)) <- indexed ]
+             else let chunkSz = max 256 ((num_nodes + 15) `div` 16)
+                      splitC [] = []
+                      splitC xs = let (h, t) = splitAt chunkSz xs in h : splitC t
+                      cvtChunk = map (\(i, (_, vs)) -> (i, map getInt vs))
+                  in concat (parMapNF cvtChunk (splitC indexed))
 
       -- whether the ordering of two nodes is only because of
       -- foreign func uses (and therefore the edge can be dropped)
@@ -965,10 +973,8 @@ splitCSIByClock topifc csi =
                 inDomain :: SchedNode -> Bool
                 inDomain sn = (getSchedNodeId sn) `S.member` cd_rs_set
 
-                -- flatten to a list
+                -- flatten to a list (already in strictly ascending Ord SchedNode order)
                 es = M.toList smap
-                -- remove the nodes which aren't in the list
-                es' = filter (inDomain . fst) es
                 -- if there are any outgoing edges not in the cd_rs, error
                 checkKeys (r,vs) =
                     let err_rs = filter (not . inDomain) vs
@@ -976,8 +982,17 @@ splitCSIByClock topifc csi =
                         then (r,vs)
                         else internalError ("schedMap not disjoint: " ++
                                             ppReadable (r, err_rs))
+                checked_es =
+                    let n = M.size smap
+                    in if n < 4096
+                       then [ checkKeys kv | kv <- es, inDomain (fst kv) ]
+                       else let chunkSz = max 512 ((n + 15) `div` 16)
+                                splitC [] = []
+                                splitC xs = let (h, t) = splitAt chunkSz xs in h : splitC t
+                                procChunk = map checkKeys . filter (inDomain . fst)
+                            in concat (parMapNF procChunk (splitC es))
             in
-                M.fromList (map checkKeys es')
+                M.fromDistinctAscList checked_es
     in
         map extractCSI domains
 
@@ -1478,7 +1493,11 @@ combineSchedInfosPar use_modular topmod abi_map prim_set has_any_ffunc hiermap p
                      in M.insert m h hm1
         heightMap = computeHeights topmod M.empty
         levelsMap = M.fromListWith (++) [ (h, [m]) | (m, h) <- M.toList heightMap ]
-        levels = [ (h, sort ms) | (h, ms) <- M.toAscList levelsMap ]
+        modWeight m = case M.lookup m abi_map of
+                        Just abi -> let ap = abmi_apkg abi
+                                    in length (apkg_rules ap) * 4 + length (apkg_local_defs ap)
+                        Nothing  -> 0
+        levels = [ (h, sortOn (negate . modWeight) (sort ms)) | (h, ms) <- M.toAscList levelsMap ]
         runLevel (!smap, !segmap, !tickmap) (_, mods) = do
             let evalMod curmod = do
                     let !res@(_, (csi_f, cache_f), msegs, mticks) =
