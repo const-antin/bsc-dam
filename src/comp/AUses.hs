@@ -925,15 +925,21 @@ type MethodUsesMap = M.Map MethodId [(UniqueUse, MethodUsers)]
 type MethodUsesList = [(MethodId, [UniqueUse])]
 
 mergeUseMapData :: [(UniqueUse, MethodUsers)] -> [(UniqueUse, MethodUsers)] -> [(UniqueUse, MethodUsers)]
-mergeUseMapData a b | null exprBlobs   = actionMergeResult
-                    | null actionBlobs = exprMergeResult
-                    | otherwise = internalError("Method has both action and expr uses " ++ ppReadable blobs)
-  where blobs = a ++ b
+mergeUseMapData a b = mergeAllUseMapData [a, b]
+
+mergeAllUseMapData :: [[(UniqueUse, MethodUsers)]] -> [(UniqueUse, MethodUsers)]
+mergeAllUseMapData [] = []
+mergeAllUseMapData [x] = x
+mergeAllUseMapData xss
+  | null exprBlobs   = actionMergeResult
+  | null actionBlobs = exprMergeResult
+  | otherwise = internalError("Method has both action and expr uses " ++ ppReadable blobs)
+  where blobs = concat xss
         (actionBlobs, exprBlobs) = partition (isUUAction . fst) blobs
-        actionMergeResult = M.toList (M.fromListWith concatMethodUsers blobs)
-        -- UUExpr merging needs to be handled carefully because we
-        -- want to be able to look up uses without the use condition
-        exprCondMerge (c1, u1) (c2, u2) = (orUseCond c1 c2, concatMethodUsers u1 u2)
+        -- Reverse blobs before M.fromListWith so left-to-right order matches
+        -- M.fromListWith (flip concatMethodUsers) / foldr M.insertWith
+        actionMergeResult = M.toList (M.fromListWith (flip concatMethodUsers) blobs)
+        exprCondMerge (c2, u2) (c1, u1) = (orUseCond c1 c2, concatMethodUsers u1 u2)
         exprMergeList = [(e, (c, mus)) | (UUExpr e c, mus) <- blobs ]
         exprMergeMap  = M.fromListWith exprCondMerge exprMergeList
         exprMergeResult = [(UUExpr e c, mus) | (e, (c, mus)) <- M.toList exprMergeMap]
@@ -973,14 +979,17 @@ createMethodUsesMap rmap avis = do
 
 -- convert (rule -> method -> uses) to (method -> uses -> users)
 -- (list of instance users will be empty in the map)
+-- Group all per-rule entries per MethodId in O(1) cons first, then merge once
+-- per MethodId in O(K log K) instead of O(K^2 log K).
 invertRuleUsesMap :: RuleUsesMap -> MethodUsesMap
 invertRuleUsesMap rMap =
-    foldr (uncurry (M.insertWith mergeUseMapData)) M.empty $
-    [cvt rId uses | (rId, (_, RuleUses pUses rUses wUses)) <- M.toList rMap,
-                    let pMUses = getMethodUUExprs pUses,
-                    let rMUses = getMethodUUExprs rUses,
-                    let wMUses = getMethodUUActions wUses,
-                    uses <- map Left pMUses ++ map Right (wMUses ++ rMUses)]
+    let grouped = foldr (\(mId, entry) acc -> M.insertWith (++) mId [entry] acc) M.empty
+                  [cvt rId uses | (rId, (_, RuleUses pUses rUses wUses)) <- M.toList rMap,
+                                  let pMUses = getMethodUUExprs pUses,
+                                  let rMUses = getMethodUUExprs rUses,
+                                  let wMUses = getMethodUUActions wUses,
+                                  uses <- map Left pMUses ++ map Right (wMUses ++ rMUses)]
+    in  M.map mergeAllUseMapData grouped
     where
         -- convert a Left/Right use into the proper triple form, for merging
         -- (Left for predicate uses, Right for action reads/writes)

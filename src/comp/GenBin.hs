@@ -3,6 +3,9 @@
 module GenBin(genBinFile, readBinFile) where
 
 import Control.Monad(when)
+import qualified Control.Exception as CE
+import System.IO(IOMode(WriteMode), withBinaryFile)
+import System.IO.Error(ioeGetErrorString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.ByteString as B
@@ -14,7 +17,8 @@ import ISyntaxUtil(icUndet)
 import CSyntax
 import Undefined(UndefKind(UNoMatch))
 import BinData
-import FileIOUtil(writeBinaryFileCatch)
+import FileIOUtil(checkDirectory)
+import FileNameUtil(getRelativeFilePath)
 import PFPrint
 
 import Debug.Trace
@@ -25,16 +29,24 @@ doTrace = elem "-trace-genbin" progArgs
 
 -- .bo file tag -- change this whenever the .bo format changes
 -- See also GenABin.header
-header :: [Byte]
-header = B.unpack $ TE.encodeUtf8 $ T.pack "bsc-bo-20260714-1"
-
 headerBS :: B.ByteString
-headerBS = B.pack header
+headerBS = TE.encodeUtf8 $ T.pack "bsc-bo-20260714-1"
 
 genBinFile :: ErrorHandle ->
               String -> CSignature -> CSignature -> IPackage a -> IO ()
-genBinFile errh fn bi_sig bo_sig ipkg =
-    writeBinaryFileCatch errh fn (header ++ encode (bi_sig, bo_sig, ipkg))
+genBinFile errh fn bi_sig bo_sig ipkg = do
+    checkDirectory fn handleErr
+    CE.catch
+      (withBinaryFile fn WriteMode $ \hdl -> do
+          B.hPut hdl headerBS
+          encodeToHandle hdl (bi_sig, bo_sig, ipkg))
+      handleErr
+  where
+    handleErr :: CE.IOException -> IO ()
+    handleErr ioe =
+        let fname_rel = getRelativeFilePath fn
+            io_msg = ioeGetErrorString ioe
+        in  bsError errh [(noPosition, EFileWriteFailure fname_rel io_msg)]
 
 readBinFile :: ErrorHandle -> String -> B.ByteString ->
                IO (CSignature, CSignature, IPackage a, String)

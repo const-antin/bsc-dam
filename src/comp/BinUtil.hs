@@ -6,8 +6,13 @@ module BinUtil (
                 replaceImportedSignatures
                ) where
 
+import Control.Concurrent(getNumCapabilities, setNumCapabilities)
+import Control.Exception(finally)
 import Control.Monad(when, foldM)
+import Data.List(foldl')
 import qualified Data.Map as M
+import qualified Data.Set as S
+import qualified ParUtil
 import Flags(Flags,
              ifcPath,
              enablePoisonPills,
@@ -58,7 +63,14 @@ readImports errh flags binmap0 hashmap0
       internalError "readImports: unexpected non-empty impsigs"
   let
       pkgName = getIdString pkgId
+      allImps = addPrelude flags imps
 
+  -- Pre-decode BFS waves of .bo files in parallel (file lookup stays sequential
+  -- for deterministic errors/-v logs; CPU-bound BinData decoding runs in ParUtil).
+  preloaded <- preloadBinFiles errh flags (Just pkgName) binmap0
+                               [ i | CImpId _ i <- allImps ]
+
+  let
       -- Replace qualified importing only (True) with unqualified and
       -- qualified (False)
       qualMergeFn newQual oldQual = if (oldQual) then newQual else oldQual
@@ -68,7 +80,7 @@ readImports errh flags binmap0 hashmap0
       -- (avoids loading packages twice and filters duplicates)
       fn (binmap, hashmap, qualmap) (CImpId q i) =
           do (binmap', hashmap', bininfo, _)
-                 <- readBin errh flags (Just pkgName) binmap hashmap i
+                 <- readBinWithCache preloaded errh flags (Just pkgName) binmap hashmap i
              let (_, _, _, ipkg, _) = bininfo
              let deps = map (getIdString . fst) $ ipkg_depends ipkg
                  dep_quals = map (\x -> (x,True)) deps
@@ -79,7 +91,7 @@ readImports errh flags binmap0 hashmap0
              return (binmap', hashmap', qualmap'')
 
   (binmap, hashmap, qualmap)
-      <- foldM fn (binmap0, hashmap0, M.empty) (addPrelude flags imps)
+      <- foldM fn (binmap0, hashmap0, M.empty) allImps
 
   let mkCImp (s, q) = case (M.lookup s binmap) of
                         Just (fn, bi_sig, _, _, _) -> CImpSign fn q bi_sig
@@ -92,11 +104,66 @@ readImports errh flags binmap0 hashmap0
   return (cpkg', binmap, hashmap)
 
 
+type PreloadedBin a = M.Map String (String, CSignature, CSignature, IPackage a, String)
+
+-- Pre-load and decode transitive .bo dependencies wave-by-wave in parallel.
+preloadBinFiles :: ErrorHandle -> Flags -> Maybe String -> BinMap a -> [Id] ->
+                   IO (PreloadedBin a)
+preloadBinFiles errh flags maybePkgName binmap0 initIds = do
+  let filterWave seen xs = go seen [] xs
+        where
+          go s acc [] = (s, reverse acc)
+          go s acc (i:is) =
+            let nm = getIdString i
+            in  if S.member nm s || M.member nm binmap0
+                then go s acc is
+                else case maybePkgName of
+                       Just pkgName | nm == pkgName -> go s acc is
+                       _ -> go (S.insert nm s) (i:acc) is
+
+      (seen0, wave0) = filterWave S.empty initIds
+
+  if null wave0
+    then return M.empty
+    else do
+      oldCaps <- getNumCapabilities
+      let loop seen acc [] = return acc
+          loop seen acc wave = do
+            -- Sequentially locate and read raw ByteStrings (preserves exact -v logs & missing-file errors)
+            rawItems <- mapM (\i -> do
+                                let binname = getIdString i ++ "." ++ binSuffix
+                                mres <- readBinFilePath errh (getIdPosition i)
+                                                        (verbose flags) binname (ifcPath flags)
+                                return (i, mres)) wave
+            let found = [ (i, file, name) | (i, Just (file, name)) <- rawItems ]
+            when (length found >= 4) ParUtil.enableParCapabilities
+            decoded <- ParUtil.parMapIO (\(i, file, name) -> do
+                                           (bi_sig, bo_sig, ipkg, hash) <- readBinFile errh name file
+                                           -- Force full decode & hash inside worker thread
+                                           length hash `seq` return (i, name, bi_sig, bo_sig, ipkg, hash))
+                                        found
+            let acc' = foldl' (\m (i, name, bi_sig, bo_sig, ipkg, hash) ->
+                                 M.insert (getIdString i) (name, bi_sig, bo_sig, ipkg, hash) m)
+                              acc decoded
+                nextIds = [ dep | (_, _, _, _, ipkg, _) <- decoded
+                                , (dep, _) <- ipkg_depends ipkg ]
+                (seen', nextWave) = filterWave seen nextIds
+            loop seen' acc' nextWave
+
+      finally (loop seen0 M.empty wave0)
+              (setNumCapabilities oldCaps)
+
+
 -- helper function that reads in a .bo file, and any .bo files that it needs
 readBin :: ErrorHandle -> Flags -> (Maybe String) ->
            BinMap a -> HashMap -> Id ->
            IO (BinMap a, HashMap, BinFile a, [Id])
-readBin errh flags maybePkgName binmap0 hashmap0 p0 = do
+readBin = readBinWithCache M.empty
+
+readBinWithCache :: PreloadedBin a -> ErrorHandle -> Flags -> (Maybe String) ->
+                    BinMap a -> HashMap -> Id ->
+                    IO (BinMap a, HashMap, BinFile a, [Id])
+readBinWithCache preloaded errh flags maybePkgName binmap0 hashmap0 p0 = do
    let
        -- if compiling a source package (that imports p0), detect when p0
        -- imports a bin-file with the same name as the source package
@@ -108,8 +175,6 @@ readBin errh flags maybePkgName binmap0 hashmap0 p0 = do
                        ECircularImportsViaBinFile pkgName (getIdString p0))]
              _ -> return ()
 
-       fn :: [Id] -> BinMap a -> HashMap -> [Id] ->
-             IO (BinMap a, HashMap, [Id])
        fn ps_read binmap hashmap [] = return (binmap, hashmap, reverse ps_read)
        fn ps_read binmap hashmap (p:ps) =
            case (M.lookup (getIdString p) binmap) of
@@ -117,7 +182,7 @@ readBin errh flags maybePkgName binmap0 hashmap0 p0 = do
              Nothing -> do
                  checkPkgName p
                  (fname, bi_sig, bo_sig, bo_pkg, hash, hashmap', impNames)
-                     <- doImport errh flags hashmap p
+                     <- doImport preloaded errh flags hashmap p
                  let binmap' = M.insert (getIdBaseString p)
                                         (fname, bi_sig, bo_sig, bo_pkg, hash)
                                         binmap
@@ -168,21 +233,25 @@ addPrelude flags imps | usePrelude flags = CImpId False idPrelude :
                       | otherwise = imps
 
 -- Import one .bo file
-doImport :: ErrorHandle -> Flags -> HashMap -> Id ->
+doImport :: PreloadedBin a -> ErrorHandle -> Flags -> HashMap -> Id ->
             IO (String, CSignature, CSignature, IPackage a, String,
                 HashMap, [Id])
-doImport errh flags hashmap i = do
+doImport preloaded errh flags hashmap i = do
     let binname = getIdString i ++ "." ++ binSuffix
         missingErr = (getIdPosition i,
                       EMissingBinFile binname (pfpString i))
         pillMsg = if (enablePoisonPills flags)
                   then bsWarning errh
                   else bsError errh
-    (file, name) <- fromMaybeM (bsError errh [missingErr]) $
-                      readBinFilePath errh (getIdPosition i)
-                          (verbose flags) binname (ifcPath flags)
-    (bi_sig, bo_sig, ipkg@(IPackage pi impHashes _ _ _), hash)
-        <- readBinFile errh name file
+    (name, bi_sig, bo_sig, ipkg@(IPackage pi impHashes _ _ _), hash) <-
+      case M.lookup (getIdString i) preloaded of
+        Just cached -> return cached
+        Nothing -> do
+          (file, name) <- fromMaybeM (bsError errh [missingErr]) $
+                            readBinFilePath errh (getIdPosition i)
+                                (verbose flags) binname (ifcPath flags)
+          (bi_sig, bo_sig, ipkg, hash) <- readBinFile errh name file
+          return (name, bi_sig, bo_sig, ipkg, hash)
     when (pi /= i) $
         bsError errh [(noPosition, EBinFilePkgNameMismatch name
                                        (pfpString i) (pfpString pi))]
