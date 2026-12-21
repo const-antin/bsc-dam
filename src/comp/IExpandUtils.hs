@@ -19,7 +19,7 @@ module IExpandUtils(
         addSubmodComments, {-getSubmodComments,-}
         addPort, getPortWires, savePortType,
         saveRules, getSavedRules, clearSavedRules, replaceSavedRules,
-        setBackendSpecific, cacheDef, lookupCExprCache, insertCExprCache,
+        setBackendSpecific, cacheDef, lookupPolyDefCache, insertPolyDefCache, lookupCExprCache, insertCExprCache,
         addStateVar, step, updHeap, getHeap, {- filterHeapPtrs, -}
         getSymTab, getDefEnv, getFlags, getErrHandle, getModuleName,
         getBNotCache, updBNotCache,
@@ -515,7 +515,9 @@ data GStateRO = GStateRO {
         heapWiresRef :: !(IORef (IM.IntMap HWireSet)),
         heapBNotsRef :: !(IORef (IM.IntMap HExpr)),
         heapCanLiftRef :: !(IORef (IM.IntMap Bool)),
-        defCacheRef :: !(IORef (M.Map Id HExpr))
+        defCacheRef :: !(IORef (M.Map Id HExpr)),
+        polyDefCacheRef :: !(IORef (M.Map (Id, [IType]) HExpr)),
+        instTypeCacheRef :: !(IORef (M.Map (IType, [IType]) IType))
         }
 
 -- full evaluator state
@@ -620,6 +622,8 @@ initGState errh flags symt alldefs atf_cache defId is_noinlined_func pps = do
     hbR     <- newIORef IM.empty
     hclR    <- newIORef IM.empty
     dcR     <- newIORef M.empty
+    pdcR    <- newIORef M.empty
+    itcR    <- newIORef M.empty
     let gsro = GStateRO { errHandle = errh,
                           symtab = symt,
                           checkMaxStep = redStepsMaxIntervals flags /= 0,
@@ -633,7 +637,9 @@ initGState errh flags symt alldefs atf_cache defId is_noinlined_func pps = do
                           heapWiresRef = hwR,
                           heapBNotsRef = hbR,
                           heapCanLiftRef = hclR,
-                          defCacheRef = dcR
+                          defCacheRef = dcR,
+                          polyDefCacheRef = pdcR,
+                          instTypeCacheRef = itcR
                         }
         gs = GState { stateNo = 0,
                       stateNameMap = M.empty,
@@ -2680,13 +2686,26 @@ getTypeNormalizer = do
   return $ changedOrId fn
 
 -- We assume the function type was normalized so it only needs
--- additional normalization if there are type arguments
+-- additional normalization if there are type arguments.
+-- Memoized in instTypeCacheRef (capped at 32,768 entries) to avoid repeating
+-- tSubstBatch + fullTypeNormalizer millions of times on identical (ICSel/ICTuple, ts) pairs.
 {-# INLINE instFunType #-}
 instFunType :: IType -> [IType] -> G IType
 instFunType t [] = return t
 instFunType t ts = do
-  norm <- getTypeNormalizer
-  return $ itInstNorm norm t ts
+  s <- get
+  let r = ro s
+      ref = instTypeCacheRef r
+      key = (t, ts)
+  m <- liftIO (readIORef ref)
+  case M.lookup key m of
+    Just res -> return res
+    Nothing  -> do
+      let !fn = fullTypeNormalizer (flags r) (symtab r) (atfCache s)
+          !res = itInstNorm (changedOrId fn) t ts
+      when (M.size m < 32768) $
+        liftIO $ writeIORef ref $! M.insert key res m
+      return res
 
 {-
 filterHeapPtrs :: (HeapCell -> Bool) -> G [HeapPointer]
@@ -2986,6 +3005,22 @@ cacheDef i t e = do
                   when doTraceDefCache $
                     traceM ("cache miss: " ++ ppReadable (i, t))
                   return e'
+
+-- Cache type-instantiated bodies of polymorphic top-level ICDefs keyed by (defId, typeArgs).
+{-# INLINE lookupPolyDefCache #-}
+lookupPolyDefCache :: Id -> [IType] -> G (Maybe HExpr)
+lookupPolyDefCache i ts = do
+  ref <- gets (polyDefCacheRef . ro)
+  m <- liftIO (readIORef ref)
+  return $ M.lookup (i, ts) m
+
+{-# INLINE insertPolyDefCache #-}
+insertPolyDefCache :: Id -> [IType] -> HExpr -> G ()
+insertPolyDefCache i ts e = do
+  ref <- gets (polyDefCacheRef . ro)
+  m <- liftIO (readIORef ref)
+  when (M.size m < 32768) $
+    liftIO $ writeIORef ref $! M.insert (i, ts) e m
 
 -- caching of dynamically evaluated CSyntax expressions
 lookupCExprCache :: CExpr -> IType -> G (Maybe HExpr)

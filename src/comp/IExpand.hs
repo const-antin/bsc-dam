@@ -3245,8 +3245,40 @@ evalDef :: Id -> IType -> HExpr -> [Arg] -> G PExpr
 evalDef i t e as = do
   -- recurse into evaluating e
   step i
-  e' <- cacheDef i t e
-  evalAp "ICDef" e' as
+  case (e, as) of
+    (ILAM {}, T _ : _) -> do
+      let peel accVars accTys (ILAM tv _ body) (T ty : rest) =
+            peel (M.insert tv ty accVars) (ty : accTys) body rest
+          peel accVars accTys body rest = (accVars, reverse accTys, body, rest)
+          (tmap, ts, body, rest) = peel M.empty [] e as
+      mcached <- lookupPolyDefCache i ts
+      case mcached of
+        Just body' -> evalAp "ICDef-poly" body' rest
+        Nothing -> do
+          norm <- getTypeNormalizerC
+          let !body' = eSubstClosedBatch norm M.empty tmap body
+          -- If all ITForAlls were instantiated to a pure non-function, non-action,
+          -- non-module value (e.g. polymorphic typeclass dictionaries like Bits,
+          -- PrimIndex, WrapField, WrapMethod, PrimSelectable), heap-allocate it
+          -- once (just like cacheDef does for monomorphic defs) so all subsequent
+          -- calls share the already-evaluated HWHNF dictionary!
+          instTy <- instFunType t ts
+          let isModTy ty = case leftmost ty of
+                             ITCon cid _ _ -> cid == idModule || cid == idPrimModule noPosition
+                             _ -> False
+              canHeapCache = case instTy of
+                ITForAll {} -> False
+                ITCon cid _ _ -> cid /= idClock && cid /= idReset
+                _ -> not (isFunType instTy) && not (isitActionValue instTy)
+                     && not (isActionType instTy) && not (isModTy instTy)
+          cachedVal <- if canHeapCache
+                       then toHeap "cache-poly-def" instTy body' (Just i)
+                       else return body'
+          insertPolyDefCache i ts cachedVal
+          evalAp "ICDef-poly" cachedVal rest
+    _ -> do
+      e' <- cacheDef i t e
+      evalAp "ICDef" e' as
 
 -- evaluate a function application
 -- [arg] is a stack of application arguments on the left spine of the expression
