@@ -69,7 +69,7 @@ import VModInfo
 import Pragma
 import Changed(changedOrId)
 import ISyntax
-import ISyntaxSubst(eSubst, eSubstBatch, eSubstClosedBatch, tSubstBatch)
+import ISyntaxSubst(eSubst, eSubstClosedBatch, tSubstBatch)
 import IConv(iConvT, iConvExpr)
 import ISyntaxUtil
 import IExpandUtils
@@ -3118,6 +3118,63 @@ evalApAccum tag exprCtx typeCtx (IAps (ILam i t body) [] [rhs]) args = do
   when doDebug $ traceM ("accum let arg=" ++ ppReadable (a', rhs'))
   evalApAccum "ILet-accum" (M.insert i a' exprCtx) typeCtx body args
 
+-- Direct IVar lookup: zero substitution!
+evalApAccum tag exprCtx _ (IVar i) args =
+  case M.lookup i exprCtx of
+    Just v  -> evalAp tag v args
+    Nothing -> internalError ("evalApAccum IVar: " ++ ppReadable i)
+
+-- IRefT is always closed: zero substitution!
+evalApAccum tag _ _ e@(IRefT {}) args =
+  evalAp tag e args
+
+-- Top-level ICDef is always closed: zero substitution!
+evalApAccum tag _ _ (ICon i (ICDef t defE)) args =
+  evalDef i t defE args
+
+-- Constants that cannot contain expression variables: skip substitution when typeCtx is empty!
+evalApAccum tag _ typeCtx e@(ICon _ ic) args
+  | M.null typeCtx && iconHasNoExprVars ic = evalAp tag e args
+  where
+    iconHasNoExprVars (ICClock {})     = False
+    iconHasNoExprVars (ICReset {})     = False
+    iconHasNoExprVars (ICInout {})     = False
+    iconHasNoExprVars (ICUndet {})     = False
+    iconHasNoExprVars (ICLazyArray {}) = False
+    iconHasNoExprVars _                = True
+
+-- Static PrimIf short-circuit: substitute/evaluate ONLY the condition c, and
+-- enter ONLY the taken branch (dead branch is never substituted!).
+evalApAccum tag exprCtx typeCtx (IAps f@(ICon _ (ICPrim _ PrimIf)) [ty] [c, thn, els]) args = do
+  norm <- getTypeNormalizerC
+  let c_sub = eSubstClosedBatch norm exprCtx typeCtx c
+  (ecnd, P pc c') <- evalUH c_sub
+  case c' of
+    ICon _ (ICInt { iVal = IntLit { ilValue = 1 } }) ->
+      addPredG pc $ evalApAccum "if-then" exprCtx typeCtx thn args
+    ICon _ (ICInt { iVal = IntLit { ilValue = 0 } }) ->
+      addPredG pc $ evalApAccum "if-else" exprCtx typeCtx els args
+    _ -> do
+      let ty'  = if M.null typeCtx then ty else changedOrId norm (tSubstBatch typeCtx ty)
+          thn' = eSubstClosedBatch norm exprCtx typeCtx thn
+          els' = eSubstClosedBatch norm exprCtx typeCtx els
+      addPredG pc $ evalAp "if-dyn" f (T ty' : E ecnd : E thn' : E els' : args)
+
+-- Direct IAps dispatch: substitute f, ts, es and push directly onto args
+-- without allocating an intermediate IAps node (and skipping f when closed).
+evalApAccum tag exprCtx typeCtx (IAps f ts es) args = do
+  norm <- getTypeNormalizerC
+  let !f' = case f of
+              ICon _ (ICDef {}) -> f
+              IRefT {}          -> f
+              IVar i            -> fromMaybe f (M.lookup i exprCtx)
+              _                 -> eSubstClosedBatch norm exprCtx typeCtx f
+      ts' = if M.null typeCtx || null ts
+            then ts
+            else map (\t -> changedOrId norm (tSubstBatch typeCtx t)) ts
+      es' = map (eSubstClosedBatch norm exprCtx typeCtx) es
+  evalAp tag f' (map T ts' ++ map E es' ++ args)
+
 -- Hit something else: apply accumulated substitutions if any, then continue
 evalApAccum tag exprCtx typeCtx e args = do
   when (doDebug || doTraceExpandBatchSubst) $
@@ -3234,17 +3291,22 @@ evalHeap (ptr, ref) = do
             P _ (IAps (ICon _ (ICUndet { })) _ _) -> internalError ("evalHeap: " ++ ppReadable (ptr, pe'))
             -- create IRefs for ICTuple fields to prevent repeat evaluation after selection
             P p (IAps f@(ICon con_name (ICTuple { fieldIds = field_names })) ts as) -> do
-                let prefix | Just pfx <- expr_name = mkUSId (unQualId pfx)
-                           | otherwise = id
-                    struct_field_names =
-                         [Just (prefix (unQualId name)) | name <- field_names]
-                argTys <- takeArgTypes (length as) <$> instFunType (iGetType f) ts
-                as' <- mapM (\(t, a, n) -> toHeap "move-tuple" t a n) $ zip3 argTys as struct_field_names
-                when doDebug $ traceM ("evalHeap move #1\n" ++ ppReadable (zip as' as))
-                let pe'' = P p (IAps f ts as')
-                {-           (mapIExprPosition cross
-                                ((heapCellToHExpr hc),
-                                 (IAps f ts (map (mapIExprPosition cross) (zip as as'))))) -}
+                let alreadyHeaped (IRefT {}) = True
+                    alreadyHeaped (ICon _ (ICForeign {})) = False
+                    alreadyHeaped (ICon _ (ICDef {})) = False
+                    alreadyHeaped (ICon _ _) = True
+                    alreadyHeaped _ = False
+                pe'' <- if all alreadyHeaped as
+                        then return pe'
+                        else do
+                          let prefix | Just pfx <- expr_name = mkUSId (unQualId pfx)
+                                     | otherwise = id
+                              struct_field_names =
+                                   [Just (prefix (unQualId name)) | name <- field_names]
+                          argTys <- takeArgTypes (length as) <$> instFunType (iGetType f) ts
+                          as' <- mapM (\(t, a, n) -> toHeap "move-tuple" t a n) $ zip3 argTys as struct_field_names
+                          when doDebug $ traceM ("evalHeap move #1\n" ++ ppReadable (zip as' as))
+                          return (P p (IAps f ts as'))
                 let new_cell = HWHNF { hc_pexpr = pe'', hc_name = expr_name }
                 updHeap "evalHeap-tuple" (ptr,ref) new_cell
                 return pe''
@@ -3258,16 +3320,21 @@ evalHeap (ptr, ref) = do
                                                    | strictPrim p = internalError ("evalHeap - prim should be evaluated:" ++ ppReadable (p, pe'))
                                                    | otherwise = True
                     isLazyOp _ = False
-                argTys <- takeArgTypes (length as) <$> instFunType (iGetType f) ts
-                let th t a = if isLazyOp f
-                             then toHeap "move-ap" t a Nothing
-                             else toHeapWHNF "move-ap" t (P pTrue a) Nothing
-                as' <- zipWithM th argTys as
-                when doDebug $ traceM ("evalHeap move #2\n" ++ ppReadable (zip as' as))
-                let pe'' = P p (IAps f ts as')
-                {-            (mapIExprPosition cross
-                                ((heapCellToHExpr hc),
-                                 (IAps f ts (map (mapIExprPosition cross) (zip as as'))))) -}
+                    alreadyHeaped (IRefT {}) = True
+                    alreadyHeaped (ICon _ (ICForeign {})) = False
+                    alreadyHeaped (ICon _ (ICDef {})) = False
+                    alreadyHeaped (ICon _ _) = True
+                    alreadyHeaped _ = False
+                pe'' <- if all alreadyHeaped as
+                        then return pe'
+                        else do
+                          argTys <- takeArgTypes (length as) <$> instFunType (iGetType f) ts
+                          let th t a = if isLazyOp f
+                                       then toHeap "move-ap" t a Nothing
+                                       else toHeapWHNF "move-ap" t (P pTrue a) Nothing
+                          as' <- zipWithM th argTys as
+                          when doDebug $ traceM ("evalHeap move #2\n" ++ ppReadable (zip as' as))
+                          return (P p (IAps f ts as'))
                 let new_cell = HWHNF { hc_pexpr = pe'', hc_name = expr_name }
                 updHeap "evalHeap-IAps" (ptr,ref) new_cell
                 return pe''

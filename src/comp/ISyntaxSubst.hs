@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE FunctionalDependencies #-}
@@ -232,10 +233,43 @@ tSubstWith tctx allIds t
     sub _    _      tt@(ITNum _) = Unchanged
     sub _    _      tt@(ITStr _) = Unchanged
 
+-- Fast zero-allocation check for whether a type contains any free type variables.
+hasFreeTVars :: IType -> Bool
+hasFreeTVars = go S.empty
+  where
+    go !bound (ITVar i)        = not (i `S.member` bound)
+    go !bound (ITAp f a)       = go bound f || go bound a
+    go !bound (ITForAll i _ t) = go (S.insert i bound) t
+    go _      (ITCon _ _ _)    = False
+    go _      (ITNum _)        = False
+    go _      (ITStr _)        = False
+
+-- Fast monomorphic single closed type substitution (zero dictionaries, zero aTVars).
+subSingleClosedType :: Id -> IType -> IType -> Changed IType
+subSingleClosedType !k v = go
+  where
+    go (ITVar i)
+      | i == k    = Changed v
+      | otherwise = Unchanged
+    go (ITAp f a) =
+      case (go f, go a) of
+        (Unchanged, Unchanged) -> Unchanged
+        (cf, ca) -> Changed (normITAp (changedOr f cf) (changedOr a ca))
+    go (ITForAll i ki body)
+      | i == k    = Unchanged
+      | otherwise = case go body of
+                      Unchanged -> Unchanged
+                      Changed b -> Changed (ITForAll i ki b)
+    go (ITCon _ _ _) = Unchanged
+    go (ITNum _)     = Unchanged
+    go (ITStr _)     = Unchanged
+
 -- Public API: single type substitution
 {-# INLINE tSubst #-}
 tSubst :: Id -> IType -> IType -> IType
-tSubst i t ty = changedOr ty (tSubstWith (SingleType i t (fTVars t)) (fTVars t `S.union` aTVars ty) ty)
+tSubst i t ty
+  | not (hasFreeTVars t) = changedOr ty (subSingleClosedType i t ty)
+  | otherwise = changedOr ty (tSubstWith (SingleType i t (fTVars t)) (fTVars t `S.union` aTVars ty) ty)
 
 -- Public API: batch type substitution
 {-# INLINE tSubstBatch #-}
@@ -245,6 +279,8 @@ tSubstBatch typeMap t
   | M.size typeMap == 1 =
       let (i, ty) = M.findMin typeMap
       in tSubst i ty t
+  | not (M.foldr (\ty acc -> hasFreeTVars ty || acc) False typeMap) =
+      changedOr t (subClosedType typeMap t)
   | otherwise =
       let ftx = S.unions $ M.elems $ M.map fTVars typeMap
           tctx = BatchType typeMap ftx
@@ -457,39 +493,167 @@ eSubstBatch norm exprMap typeMap e
                     in eSubstWith (BatchExpr exprMap fvx) (BatchTypeNorm typeMap ftx norm) (fvx `S.union` ftx `S.union` aVars e) e
 
 -- Fast path for closed expression substitution maps (all values in exprMap
--- came from IExpand's toHeap and have no free value vars). Avoids O(|exprMap|)
--- fVars scans on every let-binding while still preserving full alpha-conversion
--- safety for typeMap.
+-- came from IExpand's toHeap and have no free value vars). Uses monomorphic,
+-- zero-dictionary specialized walkers that skip type traversals entirely when
+-- typeMap is empty and skip alpha-conversion checks when typeMap is closed.
 {-# INLINE eSubstClosedBatch #-}
 eSubstClosedBatch :: forall a. (IType -> Changed IType) -> M.Map Id (IExpr a) -> M.Map Id IType -> IExpr a -> IExpr a
 eSubstClosedBatch norm exprMap typeMap e
-    | exprSize == 0 && typeSize == 0 = e
-    | Changed e' <- result = e'
-    | otherwise = e
+    | M.null exprMap && M.null typeMap = e
+    | M.null typeMap =
+        case M.size exprMap of
+          1 -> let (i, x) = M.findMin exprMap
+               in changedOr e (subSingleClosedExpr i x e)
+          _ -> changedOr e (subBatchClosedExpr exprMap e)
+    | otherwise =
+        if not (M.foldr (\t acc -> hasFreeTVars t || acc) False typeMap)
+          then changedOr e (subClosedExprType norm exprMap typeMap e)
+          else -- Rare fallback: typeMap contains free type variables
+               let ftx = if M.size typeMap == 1
+                         then fTVars (snd (M.findMin typeMap))
+                         else S.unions $ M.elems $ M.map fTVars typeMap
+                   result = case (M.size exprMap, M.size typeMap) of
+                        (0, 1) -> let (i, t) = M.findMin typeMap
+                                  in eSubstWith (EmptyExpr :: EmptyExpr a) (SingleTypeNorm i t ftx norm) (ftx `S.union` aVars e) e
+                        (0, _) -> eSubstWith (EmptyExpr :: EmptyExpr a) (BatchTypeNorm typeMap ftx norm) (ftx `S.union` aVars e) e
+                        (1, 1) -> let (ei, ex) = M.findMin exprMap
+                                      (ti, tt) = M.findMin typeMap
+                                  in eSubstWith (SingleExpr ei ex S.empty) (SingleTypeNorm ti tt ftx norm) (ftx `S.union` aVars e) e
+                        (1, _) -> let (ei, ex) = M.findMin exprMap
+                                  in eSubstWith (SingleExpr ei ex S.empty) (BatchTypeNorm typeMap ftx norm) (ftx `S.union` aVars e) e
+                        (_, 1) -> let (ti, tt) = M.findMin typeMap
+                                  in eSubstWith (BatchExpr exprMap S.empty) (SingleTypeNorm ti tt ftx norm) (ftx `S.union` aVars e) e
+                        (_, _) -> eSubstWith (BatchExpr exprMap S.empty) (BatchTypeNorm typeMap ftx norm) (ftx `S.union` aVars e) e
+               in changedOr e result
+
+-- Monomorphic closed single-expr substitution (typeMap is empty: zero type walks!)
+subSingleClosedExpr :: Id -> IExpr a -> IExpr a -> Changed (IExpr a)
+subSingleClosedExpr !k v = go
   where
-    exprSize = M.size exprMap
-    typeSize = M.size typeMap
-    result = case (exprSize, typeSize) of
-          (0, 1) -> let (i, t) = M.findMin typeMap
-                        ftx = fTVars t
-                    in eSubstWith (EmptyExpr :: EmptyExpr a) (SingleTypeNorm i t ftx norm) (ftx `S.union` aVars e) e
-          (0, _) -> let ftx = S.unions $ M.elems $ M.map fTVars typeMap
-                    in eSubstWith (EmptyExpr :: EmptyExpr a) (BatchTypeNorm typeMap ftx norm) (ftx `S.union` aVars e) e
-          (1, 0) -> let (i, x) = M.findMin exprMap
-                    in eSubstWith (SingleExpr i x S.empty) EmptyType S.empty e
-          (1, 1) -> let (ei, ex) = M.findMin exprMap
-                        (ti, tt) = M.findMin typeMap
-                        ftx = fTVars tt
-                    in eSubstWith (SingleExpr ei ex S.empty) (SingleTypeNorm ti tt ftx norm) (ftx `S.union` aVars e) e
-          (1, _) -> let (ei, ex) = M.findMin exprMap
-                        ftx = S.unions $ M.elems $ M.map fTVars typeMap
-                    in eSubstWith (SingleExpr ei ex S.empty) (BatchTypeNorm typeMap ftx norm) (ftx `S.union` aVars e) e
-          (_, 0) -> eSubstWith (BatchExpr exprMap S.empty) EmptyType S.empty e
-          (_, 1) -> let (ti, tt) = M.findMin typeMap
-                        ftx = fTVars tt
-                    in eSubstWith (BatchExpr exprMap S.empty) (SingleTypeNorm ti tt ftx norm) (ftx `S.union` aVars e) e
-          (_, _) -> let ftx = S.unions $ M.elems $ M.map fTVars typeMap
-                    in eSubstWith (BatchExpr exprMap S.empty) (BatchTypeNorm typeMap ftx norm) (ftx `S.union` aVars e) e
+    go (IVar i)
+      | i == k    = Changed v
+      | otherwise = Unchanged
+    go (IAps f ts es) =
+      case (go f, mapChanged go es) of
+        (Unchanged, Unchanged) -> Unchanged
+        (cf, ces) -> Changed (IAps (changedOr f cf) ts (changedOr es ces))
+    go (ILam i t body)
+      | i == k    = Unchanged
+      | otherwise = case go body of
+                      Unchanged -> Unchanged
+                      Changed b -> Changed (ILam i t b)
+    go (ILAM i ki body) =
+      case go body of
+        Unchanged -> Unchanged
+        Changed b -> Changed (ILAM i ki b)
+    go (ICon i ii) =
+      case subIconExpr go ii of
+        Unchanged  -> Unchanged
+        Changed ii' -> Changed (ICon i ii')
+    go (IRefT _ _ _ _) = Unchanged
+
+-- Monomorphic closed batch-expr substitution (typeMap is empty: zero type walks!)
+subBatchClosedExpr :: M.Map Id (IExpr a) -> IExpr a -> Changed (IExpr a)
+subBatchClosedExpr !m0 = go m0
+  where
+    go !m (IVar i) = maybe Unchanged Changed (M.lookup i m)
+    go !m (IAps f ts es) =
+      case (go m f, mapChanged (go m) es) of
+        (Unchanged, Unchanged) -> Unchanged
+        (cf, ces) -> Changed (IAps (changedOr f cf) ts (changedOr es ces))
+    go !m (ILam i t body) =
+      let m' = if M.member i m then M.delete i m else m
+      in if M.null m'
+           then Unchanged
+           else case go m' body of
+                  Unchanged -> Unchanged
+                  Changed b -> Changed (ILam i t b)
+    go !m (ILAM i ki body) =
+      case go m body of
+        Unchanged -> Unchanged
+        Changed b -> Changed (ILAM i ki b)
+    go !m (ICon i ii) =
+      case subIconExpr (go m) ii of
+        Unchanged   -> Unchanged
+        Changed ii' -> Changed (ICon i ii')
+    go _ (IRefT _ _ _ _) = Unchanged
+
+-- Only these 5 IConInfo variants can contain sub-expressions.
+{-# INLINE subIconExpr #-}
+subIconExpr :: (IExpr a -> Changed (IExpr a)) -> IConInfo a -> Changed (IConInfo a)
+subIconExpr esub ii@(ICUndet { imVal = Just val }) =
+  case esub val of
+    Unchanged  -> Unchanged
+    Changed v' -> Changed (ii { imVal = Just v' })
+subIconExpr esub ii@(ICClock { iClock = clk }) =
+  changed1 (\clk' -> ii { iClock = clk' }) (subClk esub clk)
+subIconExpr esub ii@(ICReset { iReset = rst }) =
+  changed1 (\rst' -> ii { iReset = rst' }) (subRst esub rst)
+subIconExpr esub ii@(ICInout { iInout = io }) =
+  changed1 (\io' -> ii { iInout = io' }) (subIo esub io)
+subIconExpr esub ii@(ICLazyArray { uninit = Just u }) =
+  changed1 (\u' -> ii { uninit = Just u' }) (subPair esub u)
+subIconExpr _ _ = Unchanged
+
+-- Monomorphic closed type substitution (all values in tmap have no free TVars).
+subClosedType :: M.Map Id IType -> IType -> Changed IType
+subClosedType !tm0
+  | M.size tm0 == 1 = let (k, v) = M.findMin tm0 in subSingleClosedType k v
+  | otherwise       = go tm0
+  where
+    go !tm (ITVar i) = maybe Unchanged Changed (M.lookup i tm)
+    go !tm (ITAp f a) =
+      case (go tm f, go tm a) of
+        (Unchanged, Unchanged) -> Unchanged
+        (cf, ca) -> Changed (normITAp (changedOr f cf) (changedOr a ca))
+    go !tm (ITForAll i k body) =
+      let tm' = if M.member i tm then M.delete i tm else tm
+      in if M.null tm'
+           then Unchanged
+           else case go tm' body of
+                  Unchanged -> Unchanged
+                  Changed b -> Changed (ITForAll i k b)
+    go _ (ITCon _ _ _) = Unchanged
+    go _ (ITNum _)     = Unchanged
+    go _ (ITStr _)     = Unchanged
+
+-- Monomorphic closed expr+type substitution with normalization (zero dictionaries,
+-- zero alpha-conversion checks because both exprMap and typeMap are closed).
+subClosedExprType :: (IType -> Changed IType) -> M.Map Id (IExpr a) -> M.Map Id IType -> IExpr a -> Changed (IExpr a)
+subClosedExprType norm !em0 !tm0 = go em0 tm0
+  where
+    tSub !tm t =
+      if M.null tm then Unchanged
+      else case subClosedType tm t of
+             Unchanged -> Unchanged
+             Changed t' -> Changed (changedOrId norm t')
+
+    go !em _ (IVar i) =
+      if M.null em then Unchanged else maybe Unchanged Changed (M.lookup i em)
+    go !em !tm (IAps f ts es) =
+      let cf  = go em tm f
+          cts = if M.null tm then Unchanged else mapChanged (tSub tm) ts
+          ces = mapChanged (go em tm) es
+      in changed3 IAps f ts es cf cts ces
+    go !em !tm (ILam i t body) =
+      let em' = if M.member i em then M.delete i em else em
+          ct  = tSub tm t
+          cb  = if M.null em' && M.null tm then Unchanged else go em' tm body
+      in changed2 (ILam i) t body ct cb
+    go !em !tm (ILAM i ki body) =
+      let tm' = if M.member i tm then M.delete i tm else tm
+      in if M.null em && M.null tm'
+           then Unchanged
+           else case go em tm' body of
+                  Unchanged -> Unchanged
+                  Changed b -> Changed (ILAM i ki b)
+    go !em !tm (ICon i ii) =
+      if M.null tm
+        then case subIconExpr (go em tm) ii of
+               Unchanged   -> Unchanged
+               Changed ii' -> Changed (ICon i ii')
+        else changed1 (ICon i) (etSubstIConInfo (tSub tm) (go em tm) ii)
+    go _ _ (IRefT _ _ _ _) = Unchanged
 
 {-# INLINE mapChanged #-}
 mapChanged :: (a -> Changed a) -> [a] -> Changed [a]

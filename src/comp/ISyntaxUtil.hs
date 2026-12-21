@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 module ISyntaxUtil where
 
 import System.IO(Handle, BufferMode(..))
@@ -15,7 +16,7 @@ import Prim
 import Id
 import PreIds
 import ISyntax
-import ISyntaxSubst(tSubst)
+import ISyntaxSubst(tSubst, tSubstBatch)
 import Wires
 import VModInfo(vFields, VFieldInfo(..), lookupOutputClockWires)
 import CType(TISort(..), StructSubType(..))
@@ -908,9 +909,13 @@ idCharLit      = dummyId noPosition
 idHandleLit    = dummyId noPosition
 
 itInst :: IType -> [IType] -> IType
-itInst (ITForAll i _ t) (a:as) = itInst (tSubst i a t) as
-itInst t                []     = t
-itInst t                as     = internalError ("itInst: " ++ ppReadable (t, as))
+itInst t [] = t
+itInst (ITForAll i _ t) [a] = tSubst i a t
+itInst t0 as0 = go M.empty t0 as0
+  where
+    go !m (ITForAll i _ t) (a:as) = go (M.insert i a m) t as
+    go !m t                []     = tSubstBatch m t
+    go _  t                as     = internalError ("itInst: " ++ ppReadable (t, as))
 
 -- Instantiate and normalize (expand type synonyms and type functions)
 itInstNorm :: (IType -> IType) -> IType -> [IType] -> IType
