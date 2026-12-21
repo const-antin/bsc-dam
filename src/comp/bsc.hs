@@ -1388,9 +1388,10 @@ genModuleC errh flags dumpnames time0 toplevel abis =
        time <- dump errh flags time DFsimMakeCBlocks dumpnames simBlockInfo
 
        -- optimize the SimCCBlocks and SimCCScheds
+       noVcd <- fmap (== Just "1") (lookupEnv "BSC_NO_VCD")
        start flags DFsimCOpt
        let (simblocks_opt, simCCscheds_opt, clk_groups_opt, gate_info_opt) =
-               simCOpt flags
+               simCOpt noVcd flags
                        (ssys_instmap sim_system_opt)
                        (simblocks, simCCscheds, clk_groups, gate_info)
        let simBlockInfo = (simblocks_opt, simCCscheds_opt, clk_groups_opt, gate_info_opt)
@@ -1456,7 +1457,8 @@ genModuleC errh flags dumpnames time0 toplevel abis =
                                      (simblocks_opt ++ primBlocks)
            creation_time = time
 
-       block_names <- simBlocksToC flags
+       block_names <- simBlocksToC noVcd
+                                   flags
                                    creation_time
                                    top_id
                                    (ssys_default_clk sim_system_opt)

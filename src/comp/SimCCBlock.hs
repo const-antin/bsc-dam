@@ -1620,8 +1620,8 @@ isOkId i = not ((isInternal i) || (isBadId i) || (isFromRHSId i))
 -- Generate a class declaration for the SimCCBlock.
 -- The declaration will include all of the state elements and local
 -- defs, along with rule and method declarations.
-simCCBlockToClassDeclaration :: SBMap -> SimCCBlock -> CCFragment
-simCCBlockToClassDeclaration sb_map sb =
+simCCBlockToClassDeclaration :: Bool -> SBMap -> SimCCBlock -> CCFragment
+simCCBlockToClassDeclaration noVcd sb_map sb =
   let clks        = [ decl $ clockType (mkVar (mkClkDefName dom))
                     | dom <- sb_domains sb]
       clk_defs    = [comment "Clock handles" (private clks)]
@@ -1703,21 +1703,23 @@ simCCBlockToClassDeclaration sb_map sb =
       vcd_def_chunks = if has_members
                        then [ decl $ vcdDefsChunkFnProto sb Nothing c | c <- [0 .. num_vcd_chunks - 1] ]
                        else []
-      vcd_changes = [ decl $ vcdFnProto sb Nothing ]
-                    ++ vcd_hdr_chunks
-                    ++ vcd_def_chunks
-                    ++
-                    (if has_members
-                     then [decl $ vcdDumpFnProto sb Nothing "vcd_defs" False]
-                     else [])
-                    ++
-                    (if has_prims
-                     then [decl $ vcdDumpFnProto sb Nothing "vcd_prims" False]
-                     else [])
-                    ++
-                    (if has_submodules
-                     then [decl $ vcdDumpFnProto sb Nothing "vcd_submodules" True]
-                     else [])
+      vcd_changes = if noVcd
+                    then [ decl $ vcdFnProto sb Nothing ]
+                    else [ decl $ vcdFnProto sb Nothing ]
+                         ++ vcd_hdr_chunks
+                         ++ vcd_def_chunks
+                         ++
+                         (if has_members
+                          then [decl $ vcdDumpFnProto sb Nothing "vcd_defs" False]
+                          else [])
+                         ++
+                         (if has_prims
+                          then [decl $ vcdDumpFnProto sb Nothing "vcd_prims" False]
+                          else [])
+                         ++
+                         (if has_submodules
+                          then [decl $ vcdDumpFnProto sb Nothing "vcd_submodules" True]
+                          else [])
       vcd         = [comment "VCD dumping routines" (public (vcd_hdr:vcd_changes))]
       class_decl  = c_class (pfxMod ++ (sb_name sb)) (Just "Module") $
                     concat [ clk_defs
@@ -1830,12 +1832,12 @@ simCCBlockConvertPartFns sb_map wdef_mod_map sb fns = do
 -- definitions (ctor, static_resets, set_rst/set_clk, dump_state, thin VCD wrappers)
 -- and splittableItems holds (weight, Either SimCCFn CCFragment) for all rules,
 -- methods, resets, init_symbols_*, and chunked VCD functions.
-simCCBlockToClassDefinitionSplit :: SBMap -> M.Map SBId (S.Set AId) ->
+simCCBlockToClassDefinitionSplit :: Bool -> SBMap -> M.Map SBId (S.Set AId) ->
                                     M.Map ClockDomain [(AId, ClockDomain)] ->
                                     M.Map (Bool,AId) ClockDomain ->
                                     SimCCBlock ->
                                     (StmtsConv, [(Int, Either SimCCFn CCFragment)])
-simCCBlockToClassDefinitionSplit sb_map wdef_mod_map clk_prop_dom_map sch_map sb =
+simCCBlockToClassDefinitionSplit noVcd sb_map wdef_mod_map clk_prop_dom_map sch_map sb =
   let scope = Just (pfxMod ++ (sb_name sb))
       state_defs = map (addSBArgs sb_map) (sb_state sb)
       task_id_set = S.fromList (sb_taskDefs sb)
@@ -2140,7 +2142,10 @@ simCCBlockToClassDefinitionSplit sb_map wdef_mod_map clk_prop_dom_map sch_map sb
                      (if (null sub_modules)
                       then []
                       else [ define vcd_submodules_proto vcd_submodules_body ])
-      vcds_core = [vcd_dump_defs, vcd_dump] ++ vcd_dump_fns
+      vcds_core = if noVcd
+                  then [ define (vcdHdrFnProto scope) (block [ ret (Just (mkUInt32 0)) ])
+                       , define (vcdFnProto sb scope) (block []) ]
+                  else [vcd_dump_defs, vcd_dump] ++ vcd_dump_fns
 
       coreConv :: StmtsConv
       coreConv = do
@@ -2192,16 +2197,18 @@ simCCBlockToClassDefinitionSplit sb_map wdef_mod_map clk_prop_dom_map sch_map sb
       methodItems = [ (max 1 (length (sf_body fn)), Left (prefixSimFnName pfxMeth fn)) | fn <- get_method_fns sb ]
       resetItems  = [ (max 1 (length (sf_body fn)), Left fn) | fn <- sb_resets sb ]
       symItems    = [ (500, Right fn) | fn <- symbol_init_fns ]
-      vcdItems    = [ (w, Right fn) | (w, fn) <- vcd_hdr_chunk_fns ++ vcd_defs_chunk_fns ]
+      vcdItems    = if noVcd
+                    then []
+                    else [ (w, Right fn) | (w, fn) <- vcd_hdr_chunk_fns ++ vcd_defs_chunk_fns ]
       splitItems  = ruleItems ++ methodItems ++ resetItems ++ symItems ++ vcdItems
   in (coreConv, splitItems)
 
-simCCBlockToClassDefinition :: SBMap -> M.Map SBId (S.Set AId) ->
+simCCBlockToClassDefinition :: Bool -> SBMap -> M.Map SBId (S.Set AId) ->
                                M.Map ClockDomain [(AId, ClockDomain)] ->
                                M.Map (Bool,AId) ClockDomain ->
                                SimCCBlock -> StmtsConv
-simCCBlockToClassDefinition sb_map wdef_mod_map clk_prop_dom_map sch_map sb = do
-  let (coreConv, splitItems) = simCCBlockToClassDefinitionSplit sb_map wdef_mod_map clk_prop_dom_map sch_map sb
+simCCBlockToClassDefinition noVcd sb_map wdef_mod_map clk_prop_dom_map sch_map sb = do
+  let (coreConv, splitItems) = simCCBlockToClassDefinitionSplit noVcd sb_map wdef_mod_map clk_prop_dom_map sch_map sb
       scope = Just (pfxMod ++ (sb_name sb))
   coreFns <- coreConv
   let fnItems   = [ fn | (_, Left fn) <- splitItems ]
