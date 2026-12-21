@@ -3,13 +3,16 @@ module SimBlocksToC ( simBlocksToC
                     , mkSchedName
                     ) where
 
-import Data.List(nub, (\\), find, genericLength, sortBy, groupBy)
+import Data.List(find, genericLength, sortBy, groupBy)
 import Data.List.Split(wordsBy)
 import Data.Maybe(catMaybes, isJust, fromJust)
 import Data.Function(on)
 import Control.Monad.State(runState)
 import System.Time -- XXX: in old-time package
+import qualified Data.ByteString.Builder as BB
 import qualified Data.Map as M
+import qualified Data.Set as S
+import ParUtil(parMapIO)
 
 import ErrorUtil(internalError)
 import Flags
@@ -24,13 +27,22 @@ import CCSyntax
 import Wires(ClockDomain)
 import VModInfo(vName_to_id)
 import PPrint(ppReadable) -- hiding (int, char)
-import Util(concatMapM, mapFst, mapSnd)
+import Util(mapFst, mapSnd)
 import SimFileUtils(codeGenOptionDescr)
 import TopUtils(TimeInfo(..))
 import Version(versionname)
 import BuildVersion(buildVersion)
 
 -- import Debug.Trace
+
+-- Order-preserving O(N log N) nub
+ordNub :: Ord a => [a] -> [a]
+ordNub = go S.empty
+  where
+    go _ [] = []
+    go seen (x:xs)
+      | S.member x seen = go seen xs
+      | otherwise       = x : go (S.insert x seen) xs
 
 -- Create many .cxx and .h files from the entire list of SimCCBlocks
 -- and SimCCScheds.  The blocks are grouped by module, the schedules
@@ -40,24 +52,24 @@ simBlocksToC :: Flags -> TimeInfo -> SBId ->
                 SBMap -> ForeignFuncMap ->
                 [String] -> [SimCCBlock] -> [SimCCSched] ->
                 [SimCCClockGroup] -> SimCCGateInfo ->
-                (String -> String -> IO String) -> IO [String]
+                (String -> BB.Builder -> IO String) -> IO [String]
 simBlocksToC flags time top_block def_clk def_rst
              sb_map ff_map reused mod_blocks scheds
              clk_groups gate_info writeFileC = do
-    let sub_ids = [ i | sb <- M.elems sb_map, (i, _, _) <- sb_state sb ]
-        top_mod_id = find (not . isPrimBlock) ((M.keys sb_map) \\ sub_ids)
-        -- Build up a structure to map a module block id and the signal name
-        -- within that block to the clock domain on which that signal is written.
-        -- Since the Ids can be both in the port and def namespace, they are encoded as a pair
-        -- "Bool,Id").
-        matchesInst i1 = \(i2,_) -> q1' == getIdQual i2
-          where q1  = getIdQualString i1
+    let sub_id_set = S.fromList [ i | sb <- M.elems sb_map, (i, _, _) <- sb_state sb ]
+        top_mod_id = find (\k -> not (isPrimBlock k) && not (S.member k sub_id_set)) (M.keys sb_map)
+        -- Pre-index clock groups by oscillator expression -> (instance FString -> ClockDomain)
+        clk_dom_maps =
+            [ (aclock_osc (grp_canonical g),
+               M.fromListWith (\_ old -> old) [ (getIdQual i2, d) | (i2, d) <- grp_instances g ])
+            | g <- clk_groups
+            ]
+        lookupDom (c,i) =
+            let q1  = getIdQualString i
                 q1' = mkFString $ if q1 == "top" then "" else drop 4 q1
-        lookupDom (c,i) clk_groups =
-            do (SimCCClockGroup _ ds) <- find (\g -> aclock_osc (grp_canonical g) == c) clk_groups
-               (_,d) <- find (matchesInst i) ds
-               return d
-        maps = [ M.singleton sbid [(fromJust d, nub (mapSnd unQualId ids_in_instance))]
+            in do (_, domMap) <- find (\(osc, _) -> osc == c) clk_dom_maps
+                  M.lookup q1' domMap
+        maps = [ M.singleton sbid [(fromJust d, ordNub (mapSnd unQualId ids_in_instance))]
                | (SimCCSched clk _ fn _) <- scheds
                -- all Ids written in this schedule function
                , let ids_written = concatMap defs_written (sf_body fn)
@@ -69,7 +81,7 @@ simBlocksToC flags time top_block def_clk def_rst
                , let sbid = lookupInstance sb_map top_mod_id inst_name
                -- lookup the clock domain for this clock in this instance
                , let i = snd (head ids_in_instance)
-               , let d = lookupDom (clk,i) clk_groups
+               , let d = lookupDom (clk,i)
                , isJust d
                ]
         -- put the maps together into a single map pairing:
@@ -93,11 +105,16 @@ simBlocksToC flags time top_block def_clk def_rst
                   (inst, mod) <- mkInstanceMap sb_map top_block,
                   let wide_defs = M.findWithDefault [] mod wdef_mod_map ]
 
-    let cvtModBlock = convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused top_block
-    module_names <- concatMapM (cvtModBlock writeFileC) mod_blocks
-    schedule_names <- convertSchedules flags time top_block def_clk def_rst sb_map ff_map
-                                       wdef_inst_map scheds clk_groups gate_info writeFileC
-    return $ module_names ++ schedule_names
+    let cvtModBlock = convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused top_block writeFileC
+        cvtSched = convertSchedules flags time top_block def_clk def_rst sb_map ff_map
+                                    wdef_inst_map scheds clk_groups gate_info writeFileC
+        -- Schedule model_<top>.cxx first so the largest file starts immediately in parallel
+        tasks = cvtSched : map cvtModBlock mod_blocks
+    results <- parMapIO id tasks
+    case results of
+      (schedule_names : module_name_lists) ->
+          return $ concat module_name_lists ++ schedule_names
+      [] -> return []
 
 lookupInstance :: SBMap -> Maybe SBId -> String -> Maybe SBId
 lookupInstance _ Nothing _ = Nothing
@@ -174,7 +191,7 @@ schedCallsForeignFn sched = fnCallsForeignFn (sched_fn sched)
 convertModuleBlock :: Flags -> SBMap -> ForeignFuncMap ->
                        M.Map SBId (M.Map (Bool,AId) ClockDomain) ->
                        M.Map SBId [AId] -> [String] -> SBId ->
-                       (String -> String -> IO String)-> SimCCBlock ->
+                       (String -> BB.Builder -> IO String)-> SimCCBlock ->
                        IO [String]
 convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused top_blk writeFileC sb = do
     let name = sb_name sb
@@ -185,7 +202,7 @@ convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused top_blk write
         is_top = (sb_id sb) == top_blk
 
         -- list of subblocks that need to be included
-        include_ids = nub (map (\(id,_,_)->id) (sb_state sb))
+        include_ids = ordNub (map (\(id,_,_)->id) (sb_state sb))
 
         -- class declaration (for the H file)
         class_decl = simCCBlockToClassDeclaration sb_map sb
@@ -194,7 +211,7 @@ convertModuleBlock flags sb_map ff_map clk_map wdef_mod_map reused top_blk write
         (method_defs, state) =
             runState (simCCBlockToClassDefinition sb_map dom_map sb)
                      (initialState ff_map wdef_inst_map (unSpecTo flags))
-        lit_defs = mkLiteralDecls (nub (literals state))
+        lit_defs = mkLiteralDecls (ordNub (literals state))
         str_defs = mkStringDecls (M.toList (str_map state))
         class_defs = lit_defs ++ str_defs ++ method_defs
     if (name `elem` reused)
@@ -211,7 +228,7 @@ convertSchedules :: Flags -> TimeInfo -> SBId ->
                     (Maybe String) -> (Maybe String) ->
                     SBMap -> ForeignFuncMap -> M.Map String [AId] ->
                     [SimCCSched] -> [SimCCClockGroup] -> SimCCGateInfo ->
-                    (String -> String -> IO String) -> IO [String]
+                    (String -> BB.Builder -> IO String) -> IO [String]
 convertSchedules flags creation_time top_id def_clk def_rst sb_map ff_map
                  wdef_map scheds clk_groups gate_info writeFileC = do
     let ids      = []
@@ -298,7 +315,7 @@ convertSchedules flags creation_time top_id def_clk def_rst sb_map ff_map
                     concat sch_fn_lists
 
         -- wide literals used in the methods
-        meth_lits = mkLiteralDecls (nub (literals state))
+        meth_lits = mkLiteralDecls (ordNub (literals state))
 
         str_lits = mkStringDecls (M.toList (str_map state))
 
@@ -611,7 +628,7 @@ mkBacking sb =
 -- referenced blocks, class declarations and method definitions.
 mkCxxAndH :: Flags -> SBMap -> String -> Bool -> Bool ->
              ([SBId],[CCFragment],[CCFragment]) ->
-             (String -> String -> IO String) -> IO [String]
+             (String -> BB.Builder -> IO String) -> IO [String]
 mkCxxAndH flags sb_map name include_foreign is_top (ids,decls,meths) writeFileC = do
   let c_file_name = mkCxxName Nothing "" name
       h_file_name = mkHName Nothing "" name
@@ -620,7 +637,7 @@ mkCxxAndH flags sb_map name include_foreign is_top (ids,decls,meths) writeFileC 
       foreign_includes = if include_foreign
                          then [cpp_include "imported_BDPI_functions.h"]
                          else []
-      state_files = (catMaybes (nub (map (idToHFile sb_map) ids)))
+      state_files = (catMaybes (ordNub (map (idToHFile sb_map) ids)))
       h_includes  = [ cpp_include "bluesim_types.h"
                     , cpp_include "bs_module.h"
                     , cpp_include "bluesim_primitives.h"
@@ -629,11 +646,11 @@ mkCxxAndH flags sb_map name include_foreign is_top (ids,decls,meths) writeFileC 
                     (map cpp_include state_files)
       c_fragments = c_includes ++ foreign_includes ++ [blankLines 1] ++ meths
       h_fragments = h_includes ++ [blankLines 1] ++ decls
-      c_file_contents = ppReadable $ program c_fragments
+      c_file_contents = renderCCFragment $ program c_fragments
       code_gen_option_comment = literal_comment [codeGenOptionDescr flags is_top]
-      h_file_contents = ppReadable $ program [ code_gen_option_comment
-                                             , protect_header name h_fragments
-                                             ]
+      h_file_contents = renderCCFragment $ program [ code_gen_option_comment
+                                                   , protect_header name h_fragments
+                                                   ]
   h_name_rel <- writeFileC h_file_name h_file_contents
   c_name_rel <- writeFileC c_file_name c_file_contents
   return [ h_name_rel, c_name_rel ]

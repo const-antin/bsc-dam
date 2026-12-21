@@ -70,6 +70,8 @@ module CCSyntax( CCFragment , CCType , CCExpr, CSign(..)
                , literal_comment
                , blankLines
                , templated
+-- Direct streaming ByteString.Builder renderer
+               , renderCCFragment
                ) where
 
 #if defined(__GLASGOW_HASKELL__) && (__GLASGOW_HASKELL__ >= 804)
@@ -78,6 +80,8 @@ import Prelude hiding ((<>))
 
 import Data.Maybe
 import Data.List(intersperse)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Builder as BB
 import PPrint hiding ( int
                      , char
                      , float
@@ -1320,5 +1324,435 @@ blankLines n = CBlankLines n
 
 templated :: CCExpr -> [CCType] -> CCExpr
 templated e args = CTemplate e args
+
+-- =========================================================================
+-- Direct streaming ByteString.Builder renderer for CCSyntax
+-- Replaces HughesPJ Doc + [Char] rendering on the Bluesim C++ hot path.
+-- =========================================================================
+
+data OptB = EmptyB | NonEmptyB !BB.Builder
+
+{-# INLINE fromOptB #-}
+fromOptB :: OptB -> BB.Builder
+fromOptB EmptyB        = mempty
+fromOptB (NonEmptyB b) = b
+
+{-# INLINE str7B #-}
+str7B :: String -> OptB
+str7B s = NonEmptyB (BB.string7 s)
+
+{-# INLINE char7B #-}
+char7B :: Char -> OptB
+char7B c = NonEmptyB (BB.char7 c)
+
+{-# INLINE spB #-}
+spB :: OptB -> OptB -> OptB
+spB EmptyB        b             = b
+spB a             EmptyB        = a
+spB (NonEmptyB a) (NonEmptyB b) = NonEmptyB (a `mappend` BB.char7 ' ' `mappend` b)
+
+{-# INLINE catB #-}
+catB :: OptB -> OptB -> OptB
+catB EmptyB        b             = b
+catB a             EmptyB        = a
+catB (NonEmptyB a) (NonEmptyB b) = NonEmptyB (a `mappend` b)
+
+{-# INLINE parenOptB #-}
+parenOptB :: Bool -> OptB -> OptB
+parenOptB False x = x
+parenOptB True  x = NonEmptyB (BB.char7 '(' `mappend` fromOptB x `mappend` BB.char7 ')')
+
+{-# INLINE parenBB #-}
+parenBB :: Bool -> BB.Builder -> BB.Builder
+parenBB False b = b
+parenBB True  b = BB.char7 '(' `mappend` b `mappend` BB.char7 ')'
+
+-- Fast precomputed space buffers for common indentation depths
+indent0, indent1, indent2, indent3, indent4, indent5, indent6, indent7, indent8 :: BS.ByteString
+indent0 = BS.replicate 0 32
+indent1 = BS.replicate 1 32
+indent2 = BS.replicate 2 32
+indent3 = BS.replicate 3 32
+indent4 = BS.replicate 4 32
+indent5 = BS.replicate 5 32
+indent6 = BS.replicate 6 32
+indent7 = BS.replicate 7 32
+indent8 = BS.replicate 8 32
+
+indent10, indent12, indent14, indent16 :: BS.ByteString
+indent10 = BS.replicate 10 32
+indent12 = BS.replicate 12 32
+indent14 = BS.replicate 14 32
+indent16 = BS.replicate 16 32
+
+{-# INLINE emitIndent #-}
+emitIndent :: Int -> BB.Builder
+emitIndent 0  = BB.byteString indent0
+emitIndent 1  = BB.byteString indent1
+emitIndent 2  = BB.byteString indent2
+emitIndent 3  = BB.byteString indent3
+emitIndent 4  = BB.byteString indent4
+emitIndent 5  = BB.byteString indent5
+emitIndent 6  = BB.byteString indent6
+emitIndent 7  = BB.byteString indent7
+emitIndent 8  = BB.byteString indent8
+emitIndent 10 = BB.byteString indent10
+emitIndent 12 = BB.byteString indent12
+emitIndent 14 = BB.byteString indent14
+emitIndent 16 = BB.byteString indent16
+emitIndent n  = BB.byteString (BS.replicate n 32)
+
+{-# INLINE nlIndent #-}
+nlIndent :: Int -> BB.Builder
+nlIndent ind = BB.char7 '\n' `mappend` emitIndent ind
+
+emitSepBy :: BB.Builder -> [BB.Builder] -> BB.Builder
+emitSepBy _   []     = mempty
+emitSepBy _   [x]    = x
+emitSepBy sep (x:xs) = x `mappend` go xs
+  where
+    go []     = mempty
+    go (y:ys) = sep `mappend` y `mappend` go ys
+
+emitCommaSep :: [BB.Builder] -> BB.Builder
+emitCommaSep = emitSepBy (BB.string7 ", ")
+
+emitLines :: Int -> [OptB] -> OptB
+emitLines ind = go
+  where
+    go []                   = EmptyB
+    go (EmptyB : rest)      = go rest
+    go (NonEmptyB b : rest) = NonEmptyB (b `mappend` goRest rest)
+    goRest []                   = mempty
+    goRest (EmptyB : rest)      = goRest rest
+    goRest (NonEmptyB b : rest) = nlIndent ind `mappend` b `mappend` goRest rest
+
+emitQual :: CQualifier -> OptB
+emitQual CTnone     = EmptyB
+emitQual CTconst    = str7B "const"
+emitQual CTvolatile = str7B "volatile"
+
+emitSign :: CSign -> OptB
+emitSign CTsigned   = str7B "signed"
+emitSign CTunsigned = str7B "unsigned"
+
+emitStorage :: CStorageClass -> OptB
+emitStorage CSnone     = EmptyB
+emitStorage CSstatic   = str7B "static"
+emitStorage CSextern   = str7B "extern"
+emitStorage CSauto     = str7B "auto"
+emitStorage CSregister = str7B "register"
+emitStorage CSmutable  = str7B "mutable"
+emitStorage CSvirtual  = str7B "virtual"
+
+emitAccess :: CAccess -> BB.Builder
+emitAccess CApublic    = BB.string7 "public"
+emitAccess CAprotected = BB.string7 "protected"
+emitAccess CAprivate   = BB.string7 "private"
+
+emitType :: Int -> CCType -> Int -> OptB -> OptB
+emitType _   CTbool _ x            = str7B "bool" `spB` x
+emitType _   CTchar _ x            = str7B "char" `spB` x
+emitType _   (CTshort s) _ x       = emitSign s `spB` str7B "short" `spB` x
+emitType _   (CTint s) _ x         = emitSign s `spB` str7B "int" `spB` x
+emitType _   (CTlong s) _ x        = emitSign s `spB` str7B "long long" `spB` x
+emitType _   CTfloat _ x           = str7B "float" `spB` x
+emitType _   CTdouble _ x          = str7B "double" `spB` x
+emitType _   CTvoid _ x            = str7B "void" `spB` x
+emitType ind (CTstruct fields) _ x = str7B "struct" `spB` emitFrag ind (CBlock fields) `spB` x
+emitType _   (CTuserType a) _ x    = NonEmptyB (BB.stringUtf8 a) `spB` x
+emitType ind (CTqualified q t) p x = emitType ind t p (emitQual q `spB` x)
+emitType ind (CTpointer t) p x =
+  let inner = char7B '*' `catB` parenOptB (p < pointerPrec) x
+  in emitType ind t pointerPrec inner
+emitType ind (CTreference t) p x =
+  let inner = char7B '&' `catB` parenOptB (p < referencePrec) x
+  in emitType ind t referencePrec inner
+emitType ind (CTarray t Nothing) p x =
+  let inner = parenOptB (p < arrayPrec) x `catB` str7B "[]"
+  in emitType ind t arrayPrec inner
+emitType ind (CTarray t (Just sz)) p x =
+  let inner = parenOptB (p < arrayPrec) x `catB`
+              NonEmptyB (BB.char7 '[' `mappend` BB.integerDec sz `mappend` BB.char7 ']')
+  in emitType ind t arrayPrec inner
+emitType ind (CTfunction rt args) p x =
+  let inner    = parenOptB (p < functionPrec) x
+      ret_type = emitType ind rt 999 EmptyB
+      arg_list = parenOptB True (emitFrag ind (CJoin (map decl args)))
+  in ret_type `spB` (inner `catB` arg_list)
+emitType ind (CTconstructor args) p x =
+  let inner    = parenOptB (p < functionPrec) x
+      arg_list = parenOptB True (emitFrag ind (CJoin (map decl args)))
+  in inner `catB` arg_list
+emitType _   CTdestructor p x =
+  let inner    = parenOptB (p < functionPrec) (char7B '~' `catB` x)
+      arg_list = str7B "()"
+  in inner `catB` arg_list
+emitType _   (CTnumeric n) _ x = NonEmptyB (BB.integerDec n) `spB` x
+emitType ind (CTtemplate t args) _ x =
+  let tB       = emitType ind t 0 EmptyB
+      arg_list = NonEmptyB (BB.char7 '<' `mappend` emitCommaSep (map (\a -> fromOptB (emitType ind a 0 EmptyB)) args) `mappend` BB.string7 " >")
+  in (tB `catB` arg_list) `spB` x
+
+emitOp :: COp -> BB.Builder
+emitOp (COp _ _ _ s) = BB.string7 s
+
+emitExpr :: Int -> CCExpr -> BB.Builder
+emitExpr _ (CVar s)                      = BB.stringUtf8 s
+emitExpr _ CLiteralNULL                  = BB.string7 "NULL"
+emitExpr _ (CLiteralString s)            = BB.stringUtf8 (to_quoted_string s)
+emitExpr _ (CLiteralChar c)              = BB.char7 '\'' `mappend` BB.stringUtf8 (show c) `mappend` BB.char7 '\''
+emitExpr _ (CLiteralBool True)           = BB.string7 "true"
+emitExpr _ (CLiteralBool False)          = BB.string7 "false"
+emitExpr _ (CLiteralBits1 True)          = BB.string7 "(tUInt8)1u"
+emitExpr _ (CLiteralBits1 False)         = BB.string7 "(tUInt8)0u"
+emitExpr _ (CLiteralBits8 n CTunsigned)  = BB.string7 "(tUInt8)" `mappend` BB.integerDec n `mappend` BB.char7 'u'
+emitExpr _ (CLiteralBits8 n CTsigned)    = BB.string7 "(tSInt8)" `mappend` BB.integerDec n
+emitExpr _ (CLiteralBits32 n CTunsigned) = BB.integerDec n `mappend` BB.char7 'u'
+emitExpr _ (CLiteralBits32 n CTsigned)   = BB.integerDec n
+emitExpr _ (CLiteralBits64 n CTunsigned) = BB.integerDec n `mappend` BB.string7 "llu"
+emitExpr _ (CLiteralBits64 n CTsigned)   = BB.integerDec n `mappend` BB.string7 "ll"
+emitExpr _ (CLiteralFloat x)             = BB.string7 (show x)
+emitExpr _ (CLiteralDouble x)            = BB.string7 (show x)
+emitExpr _ (CInitBraces [])              = BB.string7 "{ }"
+emitExpr _ (CInitBraces es)              = BB.string7 "{ " `mappend` emitCommaSep (map (emitExpr 0) es) `mappend` BB.string7 " }"
+emitExpr p (CPreOp o e)                  =
+  parenBB (p >= prec o) (emitOp o `mappend` emitExpr (prec o) e)
+emitExpr p (CPostOp e o)                 =
+  parenBB (p >= prec o) (emitExpr (prec o) e `mappend` emitOp o)
+emitExpr p (CBinOp e1 o e2)              =
+  let loperand = parenBB (forceParens o e1) (emitExpr (lprec o) e1)
+      roperand = parenBB (forceParens o e2) (emitExpr (rprec o) e2)
+  in parenBB (p >= prec o) (loperand `mappend` BB.char7 ' ' `mappend` emitOp o `mappend` BB.char7 ' ' `mappend` roperand)
+emitExpr _ (CGroup e)                    = BB.char7 '(' `mappend` emitExpr 0 e `mappend` BB.char7 ')'
+emitExpr _ (CFunCall fn args)            =
+  emitExpr callPrec fn `mappend` BB.char7 '(' `mappend` emitCommaSep (map (emitExpr 0) args) `mappend` BB.char7 ')'
+emitExpr p (CArrow struct field)         =
+  parenBB (p >= arrowPrec) (emitExpr arrowPrec struct `mappend` BB.string7 "->" `mappend` BB.stringUtf8 field)
+emitExpr p (CDot struct field)           =
+  parenBB (p > dotPrec) (emitExpr dotPrec struct `mappend` BB.char7 '.' `mappend` BB.stringUtf8 field)
+emitExpr p (CIndex arr idx)              =
+  parenBB (p >= indexPrec) (emitExpr indexPrec arr `mappend` BB.char7 '[' `mappend` emitExpr 0 idx `mappend` BB.char7 ']')
+emitExpr p (CCast ty e)                  =
+  let typ  = fromOptB (emitType 0 ty 999 EmptyB)
+      expr = BB.char7 '(' `mappend` emitExpr 0 e `mappend` BB.char7 ')'
+  in parenBB (p >= castPrec) (BB.char7 '(' `mappend` typ `mappend` BB.char7 ')' `mappend` expr)
+emitExpr p (CDereference e)              =
+  parenBB (p >= derefPrec) (BB.char7 '*' `mappend` emitExpr derefPrec e)
+emitExpr p (CAddressOf e)                =
+  parenBB (p >= addrPrec) (BB.char7 '&' `mappend` emitExpr addrPrec e)
+emitExpr p (CTernary c te fe)            =
+  parenBB (p >= ternaryPrec)
+          (emitExpr ternaryPrec c `mappend` BB.string7 " ? " `mappend`
+           emitExpr ternaryPrec te `mappend` BB.string7 " : " `mappend`
+           emitExpr ternaryPrec fe)
+emitExpr _ (CNew ty Nothing Nothing)     =
+  BB.string7 "new " `mappend` fromOptB (emitType 0 ty 999 EmptyB)
+emitExpr _ (CNew ty Nothing (Just e))    =
+  BB.string7 "new " `mappend` fromOptB (emitType 0 ty 999 EmptyB) `mappend`
+  BB.char7 '[' `mappend` emitExpr 0 e `mappend` BB.char7 ']'
+emitExpr _ (CNew ty (Just args) Nothing) =
+  BB.string7 "new " `mappend` fromOptB (emitType 0 ty 999 EmptyB) `mappend`
+  BB.char7 '(' `mappend` emitCommaSep (map (emitExpr 0) args) `mappend` BB.char7 ')'
+emitExpr _ (CNew _ (Just _) (Just _))    =
+  internalError "newArray with constructor arguments is not allowed"
+emitExpr _ (CDelete f False)             = BB.string7 "delete " `mappend` emitExpr 0 f
+emitExpr _ (CDelete f True)              = BB.string7 "delete[] " `mappend` emitExpr 0 f
+emitExpr _ (CTemplate e args)            =
+  emitExpr 0 e `mappend` BB.char7 '<' `mappend`
+  emitCommaSep (map (\a -> fromOptB (emitType 0 a 0 EmptyB)) args) `mappend`
+  BB.string7 " >"
+
+emitComment :: Int -> [String] -> BB.Builder
+emitComment _   []     = BB.string7 "/* */"
+emitComment _   [l]    = BB.string7 "/* " `mappend` BB.stringUtf8 l `mappend` BB.string7 " */"
+emitComment ind (l:ls) =
+  BB.string7 "/* " `mappend` BB.stringUtf8 l `mappend`
+  mconcat [ nlIndent ind `mappend` BB.string7 " * " `mappend` BB.stringUtf8 x | x <- ls ] `mappend`
+  nlIndent ind `mappend` BB.string7 " */"
+
+emitWrappedComment :: Int -> String -> BB.Builder
+emitWrappedComment ind s = emitComment ind (wrap (lines s))
+
+emitClauseOrBlock :: Int -> CCFragment -> BB.Builder
+emitClauseOrBlock ind blk@(CBlock _) = emitIndent ind `mappend` fromOptB (emitFrag ind blk)
+emitClauseOrBlock ind clause         = emitIndent (ind + 2) `mappend` fromOptB (emitStmt (ind + 2) clause)
+
+emitStmt :: Int -> CCFragment -> OptB
+emitStmt _   CNop                     = char7B ';'
+emitStmt ind f@(CDecl _ _)            = emitFrag ind f `catB` char7B ';'
+emitStmt ind f@(CConstruct _ _)       = emitFrag ind f `catB` char7B ';'
+emitStmt ind f@(CAssign _ _)          = emitFrag ind f `catB` char7B ';'
+emitStmt ind f@(CAssignOp _ _ _)      = emitFrag ind f `catB` char7B ';'
+emitStmt ind f@(CExpr _)              = emitFrag ind f `catB` char7B ';'
+emitStmt ind f@CContinue              = emitFrag ind f `catB` char7B ';'
+emitStmt ind f@CBreak                 = emitFrag ind f `catB` char7B ';'
+emitStmt ind f@(CReturn _)            = emitFrag ind f `catB` char7B ';'
+emitStmt ind f@(CClass _ _ _)         = emitFrag ind f `catB` char7B ';'
+emitStmt ind f@(CUsing _)             = emitFrag ind f `catB` char7B ';'
+emitStmt ind (CLiteralComment ls)     = NonEmptyB (nlIndent ind `mappend` emitComment ind ls)
+emitStmt ind (CCommented x Nothing)   = emitStmt ind x
+emitStmt ind (CCommented x (Just s))  =
+  let cmt = emitWrappedComment ind s
+  in case emitStmt ind x of
+       EmptyB        -> NonEmptyB (nlIndent ind `mappend` cmt)
+       NonEmptyB xb  -> NonEmptyB (nlIndent ind `mappend` cmt `mappend` nlIndent ind `mappend` xb)
+emitStmt ind f                        = emitFrag ind f
+
+emitFrag :: Int -> CCFragment -> OptB
+emitFrag ind f = emitFragP ind 0 f
+
+emitFragP :: Int -> Int -> CCFragment -> OptB
+emitFragP _   _ CAbstract               = EmptyB
+emitFragP _   _ CNop                    = EmptyB
+emitFragP _   p (CExpr e)               = NonEmptyB (emitExpr p e)
+emitFragP ind _ (CTyped _ f)            = emitFrag ind f
+emitFragP ind _ (CDecl sc (CTyped t (CAssign lhs rhs))) =
+  emitStorage sc `spB`
+  emitType ind t 999 (emitFrag ind lhs) `spB`
+  char7B '=' `spB`
+  NonEmptyB (emitExpr 0 rhs)
+emitFragP ind _ (CDecl sc (CTyped t f)) =
+  emitStorage sc `spB` emitType ind t 999 (emitFrag ind f)
+emitFragP ind _ (CDecl sc (CJoin fs))   =
+  emitStorage sc `spB` emitFrag ind (CJoin (map decl fs))
+emitFragP ind _ (CDecl sc f)            =
+  emitStorage sc `spB` emitFrag ind f
+emitFragP ind _ (CConstruct (CTyped t f) []) =
+  emitType ind t 999 (emitFrag ind f)
+emitFragP ind _ (CConstruct (CTyped t f) ps) =
+  emitType ind t 999 (emitFrag ind f) `catB`
+  NonEmptyB (BB.char7 '(' `mappend` emitCommaSep (map (emitExpr 0) ps) `mappend` BB.char7 ')')
+emitFragP ind _ (CAssign lhs rhs)       =
+  emitFrag ind lhs `spB` char7B '=' `spB` NonEmptyB (emitExpr 0 rhs)
+emitFragP ind _ (CAssignOp lhs op rhs)  =
+  emitFrag ind lhs `spB` NonEmptyB (emitOp op `mappend` BB.char7 '=') `spB` NonEmptyB (emitExpr 0 rhs)
+emitFragP ind _ (CJoin fs)              =
+  NonEmptyB (emitCommaSep [ fromOptB (emitFragP ind (prec oComma) x) | x <- fs ])
+emitFragP ind _ (CBlock fs)             =
+  case emitLines (ind + 2) (map (emitStmt (ind + 2)) fs) of
+    EmptyB       -> NonEmptyB (BB.char7 '{' `mappend` nlIndent ind `mappend` BB.char7 '}')
+    NonEmptyB bs -> NonEmptyB (BB.char7 '{' `mappend` nlIndent (ind + 2) `mappend` bs `mappend` nlIndent ind `mappend` BB.char7 '}')
+emitFragP ind _ (CExternBlock fs)       =
+  case emitLines (ind + 2) (map (emitStmt (ind + 2)) fs) of
+    EmptyB       -> NonEmptyB (BB.string7 "extern \"C\" {" `mappend` nlIndent ind `mappend` BB.char7 '}')
+    NonEmptyB bs -> NonEmptyB (BB.string7 "extern \"C\" {" `mappend` nlIndent (ind + 2) `mappend` bs `mappend` nlIndent ind `mappend` BB.char7 '}')
+emitFragP ind _ (CFunctionDef prt@(CDecl _ _) [] body@(CBlock _)) =
+  NonEmptyB (fromOptB (emitFrag ind prt) `mappend` nlIndent ind `mappend` fromOptB (emitFrag ind body))
+emitFragP ind _ (CFunctionDef prt@(CDecl _ _) initlist body@(CBlock _)) =
+  let ilist = emitSepBy (BB.char7 ',' `mappend` nlIndent (ind + 4))
+                        [ emitExpr (prec oComma) x | x <- initlist ]
+  in NonEmptyB (fromOptB (emitFrag ind prt) `mappend`
+                nlIndent (ind + 2) `mappend` BB.string7 ": " `mappend` ilist `mappend`
+                nlIndent ind `mappend` fromOptB (emitFrag ind body))
+emitFragP ind _ (CFunctionDef prt@(CDecl _ _) initlist body) =
+  emitFrag ind (CFunctionDef prt initlist (CBlock [body]))
+emitFragP ind _ (CFunctionDef prt initlist body) =
+  emitFrag ind (CFunctionDef (decl prt) initlist body)
+emitFragP ind _ (CLiteralComment ls)    =
+  NonEmptyB (nlIndent ind `mappend` emitComment ind ls)
+emitFragP ind p (CCommented x Nothing)  = emitFragP ind p x
+emitFragP ind p (CCommented x (Just s)) =
+  let cmt = emitWrappedComment ind s
+  in case emitFragP ind p x of
+       EmptyB       -> NonEmptyB (nlIndent ind `mappend` cmt)
+       NonEmptyB xb -> NonEmptyB (nlIndent ind `mappend` cmt `mappend` nlIndent ind `mappend` xb)
+emitFragP _   _ (CBlankLines n)
+  | n <= 0    = EmptyB
+  | otherwise = NonEmptyB (mconcat (replicate (n - 1) (BB.char7 '\n')))
+emitFragP ind _ (CProgram fs)           = emitLines ind (map (emitStmt ind) fs)
+emitFragP ind _ (CPPIf c ts es)         = emitCPPBranch ind "if" c ts es
+emitFragP ind _ (CPPIfdef c ts es)      = emitCPPBranch ind "ifdef" c ts es
+emitFragP ind _ (CPPIfndef c ts es)     = emitCPPBranch ind "ifndef" c ts es
+emitFragP _   _ (CPPDefine n args mb)   =
+  let def = NonEmptyB (BB.string7 "#define " `mappend` BB.stringUtf8 n)
+      arg_list = if null args
+                 then EmptyB
+                 else NonEmptyB (BB.char7 '(' `mappend` emitSepBy (BB.string7 " , ") (map BB.stringUtf8 args) `mappend` BB.char7 ')')
+      body = case mb of
+               Just s  -> NonEmptyB (BB.stringUtf8 s)
+               Nothing -> EmptyB
+  in (def `catB` arg_list) `spB` body
+emitFragP _   _ (CPPUndef n)            = NonEmptyB (BB.string7 "#undef " `mappend` BB.stringUtf8 n)
+emitFragP _   _ (CPPInclude file True)  = NonEmptyB (BB.string7 "#include <" `mappend` BB.stringUtf8 file `mappend` BB.char7 '>')
+emitFragP _   _ (CPPInclude file False) = NonEmptyB (BB.string7 "#include \"" `mappend` BB.stringUtf8 file `mappend` BB.char7 '"')
+emitFragP ind _ (CIf c th Nothing)      =
+  let needsBraces (CIf _ _ (Just _)) = True
+      needsBraces (CFor _ _ _ b)     = needsBraces b
+      needsBraces _                  = False
+      th' = if needsBraces th then CBlock [th] else th
+  in NonEmptyB (BB.string7 "if (" `mappend` emitExpr 0 c `mappend` BB.string7 ")\n" `mappend`
+                emitClauseOrBlock ind th')
+emitFragP ind _ (CIf c th (Just el))    =
+  let needsBraces (CIf _ _ Nothing) = True
+      needsBraces (CFor _ _ _ b)    = needsBraces b
+      needsBraces _                 = False
+      th' = if needsBraces th then CBlock [th] else th
+  in NonEmptyB (BB.string7 "if (" `mappend` emitExpr 0 c `mappend` BB.string7 ")\n" `mappend`
+                emitClauseOrBlock ind th' `mappend`
+                nlIndent ind `mappend` BB.string7 "else\n" `mappend`
+                emitClauseOrBlock ind el)
+emitFragP ind _ (CSwitch idx arms deflt) =
+  let emitArm (n, blk) =
+        let hdr = BB.string7 "case " `mappend` emitExpr 0 n `mappend` BB.char7 ':'
+        in case emitLines (ind + 2) (map (emitStmt (ind + 2)) blk) of
+             EmptyB       -> NonEmptyB hdr
+             NonEmptyB bs -> NonEmptyB (hdr `mappend` nlIndent (ind + 2) `mappend` bs)
+      emitDef (Just blk) =
+        case emitLines (ind + 2) (map (emitStmt (ind + 2)) blk) of
+          EmptyB       -> NonEmptyB (BB.string7 "default:")
+          NonEmptyB bs -> NonEmptyB (BB.string7 "default:" `mappend` nlIndent (ind + 2) `mappend` bs)
+      emitDef Nothing = EmptyB
+      bodyParts = map emitArm arms ++ [emitDef deflt]
+  in case emitLines ind bodyParts of
+       EmptyB       -> NonEmptyB (BB.string7 "switch (" `mappend` emitExpr 0 idx `mappend` BB.string7 ") {" `mappend` nlIndent ind `mappend` BB.char7 '}')
+       NonEmptyB bs -> NonEmptyB (BB.string7 "switch (" `mappend` emitExpr 0 idx `mappend` BB.string7 ") {" `mappend` nlIndent ind `mappend` bs `mappend` nlIndent ind `mappend` BB.char7 '}')
+emitFragP ind _ (CFor initF test advance body) =
+  let header = BB.string7 "for (" `mappend` fromOptB (emitFrag ind initF) `mappend` BB.string7 "; " `mappend`
+                                     emitExpr 0 test `mappend` BB.string7 "; " `mappend`
+                                     fromOptB (emitFrag ind advance) `mappend` BB.char7 ')'
+  in NonEmptyB (header `mappend` BB.char7 '\n' `mappend` emitClauseOrBlock ind body)
+emitFragP _   _ CContinue               = str7B "continue"
+emitFragP _   _ CBreak                  = str7B "break"
+emitFragP _   _ (CReturn Nothing)       = str7B "return"
+emitFragP _   _ (CReturn (Just expr))   = NonEmptyB (BB.string7 "return " `mappend` emitExpr 0 expr)
+emitFragP ind _ (CSection acc fs)       =
+  let hdr = emitAccess acc `mappend` BB.char7 ':'
+  in case emitLines (ind + 1) (map (emitStmt (ind + 1)) fs) of
+       EmptyB       -> NonEmptyB hdr
+       NonEmptyB bs -> NonEmptyB (hdr `mappend` nlIndent (ind + 1) `mappend` bs)
+emitFragP ind _ (CClass name msuper sections) =
+  let hdr = BB.stringUtf8 name `mappend`
+            (case msuper of
+               Nothing    -> BB.string7 " {"
+               Just super -> BB.string7 " : public " `mappend` BB.stringUtf8 super `mappend` BB.string7 " {")
+  in case emitLines (ind + 1) (map (emitFrag (ind + 1)) sections) of
+       EmptyB       -> NonEmptyB (hdr `mappend` nlIndent ind `mappend` BB.char7 '}')
+       NonEmptyB bs -> NonEmptyB (hdr `mappend` nlIndent (ind + 1) `mappend` bs `mappend` nlIndent ind `mappend` BB.char7 '}')
+emitFragP ind _ (CNameSpace name fs)    =
+  let hdr = BB.string7 "namespace " `mappend` BB.stringUtf8 name `mappend` nlIndent ind `mappend` BB.char7 '{'
+  in case emitLines (ind + 2) (map (emitStmt (ind + 2)) fs) of
+       EmptyB       -> NonEmptyB (hdr `mappend` nlIndent ind `mappend` BB.char7 '}')
+       NonEmptyB bs -> NonEmptyB (hdr `mappend` nlIndent (ind + 2) `mappend` bs `mappend` nlIndent ind `mappend` BB.char7 '}')
+emitFragP _   _ (CUsing name)           = NonEmptyB (BB.string7 "using namespace " `mappend` BB.stringUtf8 name)
+emitFragP _   _ f                       =
+  internalError ("malformed CCFragment reached renderCCFragment: " ++ show f)
+
+emitCPPBranch :: Int -> String -> String -> [CCFragment] -> [CCFragment] -> OptB
+emitCPPBranch ind kw c ts es =
+  let cond  = NonEmptyB (BB.char7 '#' `mappend` BB.string7 kw `mappend` BB.char7 ' ' `mappend` BB.stringUtf8 c)
+      thens = emitLines ind (map (emitStmt ind) ts)
+      elses = if null es
+              then EmptyB
+              else emitLines ind
+                     (NonEmptyB (BB.string7 "#else  /* " `mappend` BB.string7 kw `mappend` BB.char7 ' ' `mappend` BB.stringUtf8 c `mappend` BB.string7 " */")
+                      : map (emitStmt ind) es)
+      end   = NonEmptyB (BB.string7 "#endif /* " `mappend` BB.string7 kw `mappend` BB.char7 ' ' `mappend` BB.stringUtf8 c `mappend` BB.string7 " */")
+  in emitLines ind [cond, thens, elses, end]
+
+-- | Render a 'CCFragment' directly to a 'BB.Builder' with a trailing newline,
+-- bypassing HughesPJ 'Doc' and intermediate Haskell 'String' allocation.
+renderCCFragment :: CCFragment -> BB.Builder
+renderCCFragment frag = fromOptB (emitFrag 0 frag) `mappend` BB.char7 '\n'
 
 -- ----------

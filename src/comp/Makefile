@@ -193,8 +193,12 @@ GHCTMP = '-tmpdir $(TMPDIR)'
 # If you modify this, also update rts_opts in ../vendor/htcl/haskell.c
 ifeq ($(BSC_BUILD),PROF)
 RTSFLAGS = "-with-rtsopts=-H256m -K256m -i1"
+BSC_THREADED_FLAGS =
+BSC_RTSFLAGS = $(RTSFLAGS)
 else
 RTSFLAGS = "-with-rtsopts=-H256m -K10m -i1"
+BSC_THREADED_FLAGS ?= -threaded
+BSC_RTSFLAGS = "-with-rtsopts=-H256m -K10m -i1 -N -A32m -qn8"
 endif
 FVIA ?= -fasm
 GHCFLAGS = \
@@ -226,6 +230,7 @@ endif
 # Get Haskell runtime to parse and filter +RTS ... -RTS args
 # from command line arguments at program start
 RTSFLAGS += -rtsopts
+BSC_RTSFLAGS += -rtsopts
 
 # Use -O2, except when a particular GHC version has a bug that
 # needs working around, in which case, use the value set earlier
@@ -320,7 +325,7 @@ bsc: $(SOURCES)
 	./update-build-version.sh
 	./update-build-system.sh
 	$(BUILDCOMMAND) -main-is Main_$@ \
-		$(BUILDFLAGS) $(RTSFLAGS) $(BSC_BUILDLIBS)
+		$(BSC_THREADED_FLAGS) $(BUILDFLAGS) $(BSC_RTSFLAGS) $(BSC_BUILDLIBS)
 	$(POSTBUILDCOMMAND)
 
 .PHONY: bsc2bsv

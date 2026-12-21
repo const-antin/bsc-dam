@@ -8,7 +8,8 @@ import System.Process(runInteractiveProcess, waitForProcess)
 import System.Process(system)
 import System.Exit(ExitCode(ExitFailure, ExitSuccess))
 import System.FilePath(takeDirectory)
-import System.IO(hFlush, stdout, hPutStr, stderr, hGetContents, hClose, hSetBuffering, BufferMode(LineBuffering))
+import System.IO(hFlush, stdout, hPutStr, stderr, hGetContents, hClose, hSetBuffering, BufferMode(LineBuffering, BlockBuffering), withBinaryFile, IOMode(WriteMode))
+import System.IO.Error(ioeGetErrorString)
 import System.IO(hSetEncoding, utf8)
 import System.Posix.Files(fileMode,  unionFileModes, ownerExecuteMode, groupExecuteMode, setFileMode, getFileStatus, fileAccess)
 import System.Directory(getDirectoryContents, doesFileExist, getCurrentDirectory)
@@ -23,8 +24,9 @@ import Numeric(showOct)
 import Control.Monad(when, unless, filterM, liftM, foldM)
 import Control.Monad.Except(runExceptT)
 import Control.Concurrent(forkIO)
-import Control.Concurrent.MVar(newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar(newEmptyMVar, newMVar, putMVar, takeMVar, withMVar)
 import qualified Control.Exception as CE
+import qualified Data.ByteString.Builder as BB
 import qualified Data.Map as M
 import qualified Data.Set as S
 
@@ -45,7 +47,7 @@ import FileNameUtil(baseName, hasDotSuf, dropSuf, dirName, mangleFileName,
                     genFileName, createEncodedFullFilePath,
                     getFullFilePath, getRelativeFilePath)
 import FileIOUtil(writeFileCatch, readFileMaybe, removeFileCatch,
-                  readFilePath)
+                  readFilePath, checkDirectory)
 import TopUtils
 import SystemCheck(doSystemCheck)
 import BuildSystem
@@ -141,6 +143,7 @@ import SimPackageOpt(simPackageOpt)
 import SimMakeCBlocks(simMakeCBlocks)
 import SimCOpt(simCOpt)
 import SimBlocksToC(simBlocksToC)
+import CCSyntax(renderCCFragment)
 import SystemCWrapper(checkSystemCIfc, wrapSystemC)
 import SimFileUtils(analyzeBluesimDependencies)
 import Verilog(VProgram(..), vGetMainModName, getVeriInsts)
@@ -1324,18 +1327,34 @@ genModuleC errh flags dumpnames time0 toplevel abis =
        let ff_map = ssys_ffuncmap sim_system_opt
 
        blurb <- mkGenFileHeader flags
-       let mkEncodedName s = genFileName mkNameWithoutSuffix (cdir flags) prefix s
-           -- write CCSyntax to file and return the relative file name
-           writeFileC :: String -> String -> IO String
-           writeFileC name file = do
+       logLock <- newMVar ()
+       let blurbBuilder = BB.stringUtf8 (commentC blurb)
+           mkEncodedName s = genFileName mkNameWithoutSuffix (cdir flags) prefix s
+           writeBuilderCatch :: FilePath -> BB.Builder -> IO ()
+           writeBuilderCatch fname bldr = do
+             let handleErr :: CE.IOException -> IO ()
+                 handleErr e = bsError errh [(noPosition, EFileWriteFailure (getRelativeFilePath fname) (ioeGetErrorString e))]
+             checkDirectory fname handleErr
+             CE.catch
+               (withBinaryFile fname WriteMode $ \hdl -> do
+                  hSetBuffering hdl (BlockBuffering (Just 65536))
+                  BB.hPutBuilder hdl bldr)
+               handleErr
+           -- write CCSyntax Builder directly to file and return the relative file name
+           writeFileCBuilder :: String -> BB.Builder -> IO String
+           writeFileCBuilder name fileBuilder = do
              t_start <- getNow
-             start flags DFwriteC
+             withMVar logLock $ \_ -> start flags DFwriteC
              encoded_name <- mkEncodedName name
              let full_name = getFullFilePath encoded_name
                  rel_name = getRelativeFilePath encoded_name
-             writeFileCatch errh full_name ((commentC blurb) ++ file)
-             _<- dumpStr errh flags t_start DFwriteC dumpnames name
+             writeBuilderCatch full_name (blurbBuilder `mappend` fileBuilder)
+             withMVar logLock $ \_ -> do
+               _ <- dumpStr errh flags t_start DFwriteC dumpnames name
+               return ()
              return rel_name
+           writeFileC :: String -> String -> IO String
+           writeFileC name file = writeFileCBuilder name (BB.stringUtf8 file)
 
        -- convert SimCCBlocks and SimCCScheds to CCSyntax
        start flags DFsimBlocksToC
@@ -1355,16 +1374,16 @@ genModuleC errh flags dumpnames time0 toplevel abis =
                                    simCCscheds_opt
                                    clk_groups_opt
                                    gate_info_opt
-                                   writeFileC
+                                   writeFileCBuilder
 
        -- generate a header with imported function declarations
        let import_header =
              if M.null ff_map
              then []
              else [("imported_BDPI_functions.h",
-                    ppReadable (mkImportDeclarations ff_map))]
+                    renderCCFragment (mkImportDeclarations ff_map))]
 
-       imp_names <- mapM (uncurry writeFileC) import_header
+       imp_names <- mapM (uncurry writeFileCBuilder) import_header
 
        let core_names = imp_names ++ block_names
 

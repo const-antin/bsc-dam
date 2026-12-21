@@ -8,7 +8,8 @@ import AOpt(aExpandDynSel, aInsertCaseDef)
 import Prim
 import IntLit
 import IntegerUtil(aaaa)
-import Util(mapSndM, map_mapM)
+import Util(map_mapM)
+import ParUtil(parMapIONF)
 import Error(internalError, ErrMsg(..), ErrorHandle, bsError)
 import Id(isFromRHSId, dummy_id, mkIdCanFire, mkIdWillFire)
 import Position(noPosition)
@@ -26,7 +27,7 @@ import Util(map_insertManyWith)
 simPackageOpt :: ErrorHandle -> Flags -> SimSystem -> IO SimSystem
 simPackageOpt errh flags ss = do
   let pkgs0 = M.toList (ssys_packages ss)
-  pkgs1 <- mapSndM (pkgOpt errh flags) pkgs0
+  pkgs1 <- parMapIONF (\(k, p) -> do p' <- pkgOpt errh flags p; return (k, p')) pkgs0
   return $ ss { ssys_packages = M.fromList pkgs1 }
 
 pkgOpt :: ErrorHandle -> Flags -> SimPackage -> IO SimPackage
