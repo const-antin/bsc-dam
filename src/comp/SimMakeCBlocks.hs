@@ -506,28 +506,37 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                    ]
 
       -- ----------
-      -- rule functions
-
-      drs = [ M.singleton clk [(aid,r')]
-            | r <- rules
-            , let clk = wpClockDomain (arule_wprops r)
-            , let aid = aRuleName r
-            , let r'  = cvtARule modId def_map method_order_map reset_list r
-            ]
-      rule_fns = M.toList (M.unionsWith (++) drs)
+      -- rule functions (parallelized for large modules + O(R) grouping instead of O(R^2) unionsWith)
+      cvtRuleItem r =
+          (wpClockDomain (arule_wprops r), (aRuleName r, cvtARule modId def_map method_order_map reset_list r))
+      rule_pairs =
+          let n = length rules
+          in if n < 256
+             then map cvtRuleItem rules
+             else let chunkSz = max 32 ((n + 15) `div` 16)
+                      splitC [] = []
+                      splitC xs = let (h, t) = splitAt chunkSz xs in h : splitC t
+                  in concat (parMapNF (map cvtRuleItem) (splitC rules))
+      rule_fns = M.toList $ M.map reverse $
+          foldl' (\m (clk, pair) -> M.insertWith (++) clk [pair] m) M.empty rule_pairs
 
       -- ----------
-      -- method functions
-
-      dms = [ M.singleton clk [(aid, fromJust m')]
-            | m <- iface
-            , let aid = aif_name m
-            , let m' = cvtIFace modId (sp_pps pkg) is_dirty_eligible
-                           def_map meth_map method_order_map reset_list m
-            , isJust m'
-            , let clk = wpClockDomain (aif_props m)
-            ]
-      method_fns = M.toList (M.unionsWith (++) dms)
+      -- method functions (parallelized for large modules + O(M) grouping)
+      cvtMethItem m =
+          case cvtIFace modId (sp_pps pkg) is_dirty_eligible
+                        def_map meth_map method_order_map reset_list m of
+            Just m' -> Just (wpClockDomain (aif_props m), (aif_name m, m'))
+            Nothing -> Nothing
+      meth_pairs =
+          let n = length iface
+          in if n < 256
+             then mapMaybe cvtMethItem iface
+             else let chunkSz = max 32 ((n + 15) `div` 16)
+                      splitC [] = []
+                      splitC xs = let (h, t) = splitAt chunkSz xs in h : splitC t
+                  in concat (parMapNF (mapMaybe cvtMethItem) (splitC iface))
+      method_fns = M.toList $ M.map reverse $
+          foldl' (\m (clk, pair) -> M.insertWith (++) clk [pair] m) M.empty meth_pairs
 
       -- ----------
       -- output resets

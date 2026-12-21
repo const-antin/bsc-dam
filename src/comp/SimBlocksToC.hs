@@ -202,20 +202,26 @@ simCOptAndBlocksToC noVcd flags time top_block def_clk def_rst
         indexedBlocks = zip [(0 :: Int)..] mod_blocks
         sortedBlocks = sortBy (flip compare `on` (sbWeight . snd)) indexedBlocks
 
-        processOne (idx, sb) = do
-            let (sb_opt, smoves) = optSimCCBlock optEnv sb
-            ns <- convertModuleBlock noVcd flags sb_meta_map ff_map clk_map
-                                     wdef_mod_map clk_prop_map reused_set top_block writeFileC sb_opt
-            return (idx, ns, smoves)
-
-    mod_results <- parMapIO processOne sortedBlocks
-    let ordered = sortBy (compare `on` (\(i, _, _) -> i)) mod_results
-        all_smoves = concatMap (\(_, _, sm) -> sm) ordered
+        -- Optimize blocks in parallel first (dropping raw SimCCBlocks immediately),
+        -- then overlap convertSchedules (model_<top>.cxx + 32 parts) with ALL
+        -- convertModuleBlock tasks in a single largest-first parMapIO!
+        optResults = parMapNF (\(idx, sb) -> let (sb_opt, sm) = optSimCCBlock optEnv sb in (idx, sb_opt, sm))
+                              sortedBlocks
+        all_smoves = concatMap (\(_, _, sm) -> sm) optResults
         scheds_opt = optSimCCScheds optEnv all_smoves scheds
-    schedule_names <- convertSchedules noVcd flags time top_block def_clk def_rst
-                                       sb_meta_map ff_map wdef_inst_map covered_clk_insts
-                                       scheds_opt clk_groups gate_info writeFileC
-    return $ concatMap (\(_, ns, _) -> ns) ordered ++ schedule_names
+        cvtSched = convertSchedules noVcd flags time top_block def_clk def_rst
+                                    sb_meta_map ff_map wdef_inst_map covered_clk_insts
+                                    scheds_opt clk_groups gate_info writeFileC
+        cvtMod sb_opt = convertModuleBlock noVcd flags sb_meta_map ff_map clk_map
+                                           wdef_mod_map clk_prop_map reused_set top_block writeFileC sb_opt
+        tasks = ((-1 :: Int), cvtSched)
+              : [ (idx, cvtMod sb_opt) | (idx, sb_opt, _) <- optResults ]
+    results <- parMapIO (\(idx, act) -> do ns <- act; return (idx, ns)) tasks
+    let ordered = sortBy (compare `on` fst) results
+    case ordered of
+      ((-1, schedule_names) : mod_results) ->
+          return $ concatMap snd mod_results ++ schedule_names
+      _ -> return []
 
 lookupInstance :: M.Map SBId (M.Map String SBId) -> Maybe SBId -> String -> Maybe SBId
 lookupInstance _ Nothing _ = Nothing
@@ -478,14 +484,19 @@ convertModuleBlock noVcd flags sb_map ff_map clk_map wdef_mod_map clk_prop_map r
                       pFrags = pIncs ++ pLits ++ pStrs ++ fnDefs ++ intersperse (blankLines 1) fragItems
                       pName  = mkCxxName Nothing "" (name ++ "_part_" ++ show partIdx)
                   writeFileC pName (renderCCFragment $ program pFrags)
-            base_names <- mkCxxAndH flags sb_map name False is_top
+            let allWriteTasks =
+                    Left (mkCxxAndH flags sb_map name False is_top
                                     ( include_ids
                                     , [class_decl]
                                     , core_all
                                     )
-                                    writeFileC
-            part_names <- parMapIO emitPart (zip [(0 :: Int)..] buckets)
-            return $ base_names ++ part_names
+                                    writeFileC)
+                    : [ Right (emitPart p) | p <- zip [(0 :: Int)..] buckets ]
+            writeResults <- parMapIO (\t -> case t of
+                                              Left act  -> act
+                                              Right act -> fmap (:[]) act)
+                                     allWriteTasks
+            return (concat writeResults)
 
 -- Convert the schedule and reset functions into .cxx and .h files
 convertSchedules :: Bool -> Flags -> TimeInfo -> SBId ->

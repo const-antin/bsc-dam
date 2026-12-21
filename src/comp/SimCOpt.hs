@@ -276,15 +276,22 @@ optSimCCBlock env b =
       sbid    = sb_id b
       fns     = (get_rule_fns b) ++ (get_method_fns b) ++ (sb_resets b)
 
-      -- Local refs for this block only (keyed by AId, not (SBId, AId)!)
-      loc_refs = [ (aid, dr)
-                 | (aid, dr) <- concatMap (getFnRefs False) fns
-                 , let q = getIdQualString aid
-                 , null q || case resolveChildSBId (sce_block_id_set env) (sce_block_state_map env) sbid q of
-                               Just _  -> False
-                               Nothing -> True
-                 ]
-      loc_map = M.fromListWith combine_refs loc_refs
+      -- Local refs for this block only (keyed by AId; parallelized for giant modules!)
+      scanLocalFn fn =
+          [ (aid, dr)
+          | (aid, dr) <- getFnRefs False fn
+          , let q = getIdQualString aid
+          , null q || case resolveChildSBId (sce_block_id_set env) (sce_block_state_map env) sbid q of
+                        Just _  -> False
+                        Nothing -> True
+          ]
+      loc_map =
+          if length fns < 256
+          then M.fromListWith combine_refs (concatMap scanLocalFn fns)
+          else let chunkSz = max 32 ((length fns + 15) `div` 16)
+                   chunks = splitChunks chunkSz fns
+                   perChunk = parMapNF (M.fromListWith combine_refs . concatMap scanLocalFn) chunks
+               in M.unionsWith combine_refs perChunk
       x_map   = M.findWithDefault M.empty sbid (sce_xrefs_by_blk env)
       s_map   = M.findWithDefault M.empty sbid (sce_srefs_by_blk env)
       all_defs = M.unionWith combine_refs (M.unionWith combine_refs loc_map x_map) s_map
@@ -350,9 +357,13 @@ optSimCCBlock env b =
           else let candSet = S.fromList (map fst multi_cands)
                    fnMap = M.fromList [ (sf_name f, f) | f <- fns ]
                    refFnNames = S.toList $ S.fromList [ fnm | (_, flocs) <- multi_cands, (fnm, _) <- flocs ]
-                   badSet = S.unions [ collectReadBeforeWrite candSet (sf_body f)
-                                     | fnm <- refFnNames
-                                     , Just f <- [M.lookup fnm fnMap] ]
+                   badSet =
+                     let refFns = [ f | fnm <- refFnNames, Just f <- [M.lookup fnm fnMap] ]
+                     in if length refFns < 128
+                        then S.unions [ collectReadBeforeWrite candSet (sf_body f) | f <- refFns ]
+                        else let chunkSz = max 32 ((length refFns + 15) `div` 16)
+                             in S.unions (parMapNF (S.unions . map (collectReadBeforeWrite candSet . sf_body))
+                                                   (splitChunks chunkSz refFns))
                in [ (fnm, [aid])
                   | (aid, flocs) <- multi_cands
                   , S.notMember aid badSet
@@ -384,8 +395,14 @@ optSimCCBlock env b =
               then pubs
               else sortOn (getIdBaseString . snd) (pubs ++ promoted_privs)
       ports = filter (isPortKept . sndOf3) (sb_methodPorts b)
-      rls   = [ (mcd, mapSnd moveAndClean fs) | (mcd, fs) <- sb_rules b ]
-      meths = [ (mcd, mapSnd moveAndClean fs) | (mcd, fs) <- sb_methods b ]
+      parMapSndClean pairs =
+          let n = length pairs
+          in if n < 256
+             then mapSnd moveAndClean pairs
+             else let chunkSz = max 32 ((n + 15) `div` 16)
+                  in concat (parMapNF (mapSnd moveAndClean) (splitChunks chunkSz pairs))
+      rls   = [ (mcd, parMapSndClean fs) | (mcd, fs) <- sb_rules b ]
+      meths = [ (mcd, parMapSndClean fs) | (mcd, fs) <- sb_methods b ]
       rsts  = map removeUnusedLocals (sb_resets b)
       b' = b { sb_publicDefs  = pubs'
              , sb_privateDefs = privs'
