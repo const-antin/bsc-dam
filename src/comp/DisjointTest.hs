@@ -203,9 +203,9 @@ checkDisjointExprWithCtxInfo dts ctx1 ctx2 e1 e2
 -- Determine worker count for process-parallel Yices evaluation.
 -- Only enabled on Unix when GHC RTS has 1 capability (-N1, default for bsc -u)
 -- so forkProcess is 100% safe and deadlock-free.
-getParYicesWorkers :: Int -> IO Int
-getParYicesWorkers nItems
-  | nItems < 256 = return 1
+getParYicesWorkers :: Int -> Int -> IO Int
+getParYicesWorkers minThresh nItems
+  | nItems < minThresh = return 1
   | otherwise = do
 #if !defined(mingw32_HOST_OS)
       caps <- getNumCapabilities
@@ -217,9 +217,9 @@ getParYicesWorkers nItems
           let req = case mEnv of
                       Just "0"     -> 1
                       Just "false" -> 1
-                      Just s       -> maybe (min 16 procs) (max 1 . min 32) (readMaybe s)
-                      Nothing      -> min 16 procs
-          return (min req (max 1 (nItems `div` 128)))
+                      Just s       -> maybe (min 32 procs) (max 1 . min 64) (readMaybe s)
+                      Nothing      -> min 32 procs
+          return (min req (max 1 (nItems `div` max 16 (minThresh `div` 2))))
 #else
       return 1
 #endif
@@ -324,7 +324,7 @@ checkDisjointExprWithCtxBatch dts0 queries = do
         decodeRes '2' = Just True
         decodeRes _   = Nothing
 
-    workers <- getParYicesWorkers (length unres)
+    workers <- getParYicesWorkers 64 (length unres)
     case (dts0, workers >= 2) of
       (DTS_Yices _ ystate0, True) -> do
           let chunks = splitContiguous workers unres
@@ -409,7 +409,7 @@ genDisjointSet dt_state ruleNames pragmas = do
             Just False -> return (unsatSet, unknownSet, st')
             Nothing    -> return (unsatSet, IS.insert i unknownSet, st')
 
-  satWorkers <- getParYicesWorkers (length satCheckIds)
+  satWorkers <- getParYicesWorkers 256 (length satCheckIds)
   (unsatRules, unknownRules, dt_state1) <-
       case (dt_state, satWorkers >= 2) of
         (DTS_Yices _ ystate0, True) -> do
@@ -675,7 +675,7 @@ genDisjointSet dt_state ruleNames pragmas = do
                         _         -> rset
           return (rset', st')
 
-  pairWorkers <- getParYicesWorkers (length yicesPairs)
+  pairWorkers <- getParYicesWorkers 256 (length yicesPairs)
   (rsetFinal, dt_state2) <-
       case (dt_state1, pairWorkers >= 2) of
         (DTS_Yices _ ystate1, True) -> do
