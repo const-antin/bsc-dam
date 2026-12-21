@@ -117,7 +117,7 @@ import VModInfo(vPath, vFields, vArgs,
                 mkNamedEnable, mkNamedOutputs)
 import Pragma
 import Control.Monad(when)
-import Data.Maybe(isJust, isNothing, fromJust)
+import Data.Maybe(isNothing)
 import Data.List(partition, genericIndex, genericLength)
 import Id(unQualId, getIdBaseString)
 import Eval
@@ -852,35 +852,33 @@ aPathsPreSched errh flags apkg = do
   --  * There is no path from a module's static parameters, clock, or reset
   --    (but there are paths for instantiation arguments which become ports)
 
-  let findOutputPathNodes inst_id vname methods =
-          [ (clk, PNStateMethodRes inst_id meth_id res_num) |
-                (meth_id, _, _, numbered_res, clk) <- methods,
-                (res_name, res_num) <- numbered_res,
-                res_name == vname
-          ]
-      findInputPathNodes inst_id vname methods argpairs =
-          [ (Nothing, PNStateArgument inst_id arg_id arg_num) |
-                (arg_id, arg_num, _) <- argpairs
-          ] ++
-          [ (clk, PNStateMethodEnable inst_id meth_id) |
-                (meth_id, _, Just enable, _, clk) <- methods,
-                enable == vname
-          ] ++
-          [ (clk, PNStateMethodArg inst_id meth_id arg_num port_num) |
-                (meth_id, args, _, _, clk) <- methods,
-                (arg, arg_num, port_num) <- args,
-                arg == vname
-          ]
+  -- Connect module inputs and outputs based on the path annotations.
+  -- Build per-instance VName -> PathNode maps once to avoid O(|pathpairs| * |methods|).
+  let mkStateInternalEdges (inst_id, pathpairs, argpairs, methods)
+        | null pathpairs = []
+        | otherwise =
+            let argNodes = [ (Nothing, PNStateArgument inst_id arg_id arg_num)
+                           | (arg_id, arg_num, _) <- argpairs ]
+                inMap = M.fromListWith (++) $
+                    [ (enable, [(clk, PNStateMethodEnable inst_id meth_id)])
+                    | (meth_id, _, Just enable, _, clk) <- methods ] ++
+                    [ (arg, [(clk, PNStateMethodArg inst_id meth_id arg_num port_num)])
+                    | (meth_id, args, _, _, clk) <- methods
+                    , (arg, arg_num, port_num) <- args ]
+                outMap = M.fromListWith (++) $
+                    [ (res_name, [(clk, PNStateMethodRes inst_id meth_id res_num)])
+                    | (meth_id, _, _, numbered_res, clk) <- methods
+                    , (res_name, res_num) <- numbered_res ]
+            in  [ (pn1, pn2)
+                | (vname1, vname2) <- pathpairs
+                , let inNodes = argNodes ++ M.findWithDefault [] vname1 inMap
+                , let outNodes = M.findWithDefault [] vname2 outMap
+                , (clk1, pn1) <- inNodes
+                , (clk2, pn2) <- outNodes
+                , (clk1 == clk2) || (isNothing clk1) || (isNothing clk2)
+                ]
 
-  -- Connect module inputs and outputs based on the path annotations
-  let state_internal_edges =
-          [ (pn1, pn2) |
-                (inst_id, pathpairs, argpairs, methods) <- state_instances,
-                (vname1, vname2) <- pathpairs,
-                (clk1,pn1) <- findInputPathNodes inst_id vname1 methods argpairs,
-                (clk2,pn2) <- findOutputPathNodes inst_id vname2 methods,
-                (clk1 == clk2) || (isNothing clk1) || (isNothing clk2)
-          ]
+  let state_internal_edges = concatMap mkStateInternalEdges state_instances
 
   -- Connect module instantiation arguments to the expressions provided
   -- at instantiation time for their values.
@@ -983,23 +981,42 @@ aPathsPreSched errh flags apkg = do
   let reachables = findReachables pathgraph' will_fire_nodes
 
   -- pairs of PathNode
-  let urgency_pairs =
+  -- Extract reachable PNCanFire and PNTopMethodReady nodes in a single pass
+  -- over each rule's reachables list (O(sum |rs|) instead of O(R^2 * |rs|)).
+  let cf_order_map = M.fromList (zip rule_ids [(0::Int)..])
+      ifc_def_order_map = M.fromList (zip [ meth_id | (AIDef { aif_name = meth_id }) <- ifc ] [(0::Int)..])
+
+      -- Keep first path seen per target node (matching Data.List.lookup semantics)
+      wf_cf_and_rdy =
+          [ (wf_rule_id, cfMap, rdyMap)
+          | (PNWillFire wf_rule_id, rs) <- zip will_fire_nodes reachables
+          , let (cfMap, rdyMap) = foldr collectTarget (M.empty, M.empty) rs
+          ]
+        where
+          collectTarget (PNCanFire cid, path) (cm, rm)
+            | M.member cid cf_order_map = (M.insert cid path cm, rm)
+          collectTarget (PNTopMethodReady mid, path) (cm, rm)
+            | M.member mid ifc_def_order_map = (cm, M.insert mid path rm)
+          collectTarget _ acc = acc
+
+      urgency_pairs =
           -- edges from WF to CF of rule (or action/actionvalue method)
-          [ (wf_rule_id, cf_rule_id, filtered_path) |
-                (PNWillFire wf_rule_id, rs) <- zip will_fire_nodes reachables,
-                cf_node@(PNCanFire cf_rule_id) <- can_fire_nodes,
-                let mpath = lookup cf_node rs,
-                isJust mpath,
-                let filtered_path = reverse (filterPNDefs (fromJust mpath)) ]
+          [ (wf_rule_id, cf_rule_id, reverse (filterPNDefs path))
+          | (wf_rule_id, cfMap, _) <- wf_cf_and_rdy
+          , not (M.null cfMap)
+          , (_, (cf_rule_id, path)) <-
+              M.toAscList $ M.fromList [ (cf_order_map M.! cid, (cid, p))
+                                       | (cid, p) <- M.toList cfMap ]
+          ]
           ++
           -- edges from WF to RDY of value method
-          [ (wf_rule_id, meth_id, filtered_path) |
-                (PNWillFire wf_rule_id, rs) <- zip will_fire_nodes reachables,
-                (AIDef { aif_name = meth_id }) <- ifc,
-                let meth_node = (PNTopMethodReady meth_id),
-                let mpath = lookup meth_node rs,
-                isJust mpath,
-                let filtered_path = reverse (filterPNDefs (fromJust mpath)) ]
+          [ (wf_rule_id, meth_id, reverse (filterPNDefs path))
+          | (wf_rule_id, _, rdyMap) <- wf_cf_and_rdy
+          , not (M.null rdyMap)
+          , (_, (meth_id, path)) <-
+              M.toAscList $ M.fromList [ (ifc_def_order_map M.! mid, (mid, p))
+                                       | (mid, p) <- M.toList rdyMap ]
+          ]
 
 
   when trace_apaths $ do
@@ -1069,8 +1086,10 @@ aPathsPostSched flags pps apkg pathGraphInfo (ASchedule scheds _) = do
       --   The RDY of a method can have paths from the WF of
       --     conflicting more urgent rules
       mkSchedEdges (ASchedEsposito ss) =
-        let isUserRule i = i `elem` user_rule_ids
-            isRule     i = i `elem` rule_ids
+        let user_rule_set = S.fromList user_rule_ids
+            rule_set      = S.fromList rule_ids
+            isUserRule i = i `S.member` user_rule_set
+            isRule     i = i `S.member` rule_set
             ss'        = [(i, partition isRule cs) | (i,cs) <- ss ]
             (rule_sched, meth_sched) = partition (isUserRule . fst) ss'
             rr_edges = -- WF of conflicting rule -> WF of user-rule
@@ -1121,8 +1140,9 @@ aPathsPostSched flags pps apkg pathGraphInfo (ASchedule scheds _) = do
   let pathpairs = [ (input, output) |
                         -- we don't need to know the path
                         (input, rs) <- zip mod_inputs reachables,
+                        let rset = S.fromList (map fst rs),
                         output <- mod_outputs,
-                        isJust (lookup output rs) ]
+                        S.member output rset ]
 
   -- --------------------
   -- Convert the path ids from PathNode to VName

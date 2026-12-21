@@ -9,11 +9,12 @@ module DisjointTest(
                    ) where
 
 import qualified Data.Set as S
-import qualified Data.Map as M
-import Control.Monad(foldM {- , when -})
-import Data.List (genericIndex)
+import qualified Data.Map.Strict as M
+import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
+import Control.Monad(foldM)
+import Data.List (foldl', genericIndex)
 
-import Util(ordPair,uniquePairs)
 
 import Error(ErrorHandle, internalError)
 import Pretty
@@ -22,11 +23,12 @@ import PPrint(PPrint(..), ppReadable)
 import Flags
 import ASyntax
 import ASyntaxUtil(AExprs(..), aAnd)
+import Prim(PrimOp(PrimBAnd, PrimBNot, PrimEQ))
+import IntLit(IntLit(..))
 import Pragma
 
 import VModInfo(VModInfo)
 import AExpr2Util(getMethodOutputPorts)
---import Debug.Trace(trace)
 
 import qualified AExpr2STP as STP
          (SState, initSState, addADefToSState,
@@ -39,9 +41,29 @@ import qualified AExpr2Yices as Yices
 
 type RuleDisjointTest = ARuleId -> ARuleId -> Bool
 
+-- Precomputed per-rule structural facts for exact support factoring and
+-- syntactic disjointness pre-filtering.
+data RuleFact = RuleFact
+    { rfSupport     :: !(S.Set ASupport)
+    , rfPinned      :: !(M.Map ASupport Integer)
+    , rfFreeSupport :: !(S.Set ASupport)
+    , rfPosDefs     :: !(S.Set AId)
+    , rfNegDefs     :: !(S.Set AId)
+    , rfExprEqs     :: !(M.Map AExpr Integer)
+    , rfTrivUnsat   :: !Bool
+    , rfAllPinned   :: !Bool  -- True iff every conjunct was a pure 0-ary leaf pin
+    }
+
+data DisjointMeta = DisjointMeta
+    { dmSupportMap :: !DSupportMap
+    , dmRuleFacts  :: !(M.Map ARuleId RuleFact)
+    , dmIdToDef    :: !(M.Map AId ADef)
+    , dmPortMap    :: !(M.Map AId VModInfo)
+    }
+
 -- A single data type for either of the disjoint-testing state
-data DisjointTestState = DTS_Yices DSupportMap Yices.YState
-                       | DTS_STP   DSupportMap STP.SState
+data DisjointTestState = DTS_Yices !DisjointMeta !Yices.YState
+                       | DTS_STP   !DisjointMeta !STP.SState
 
 -- -------------------------
 
@@ -50,178 +72,271 @@ initDisjointTestState ::
     [ADef] -> [AVInst] -> [(ARuleId, [AExpr], Maybe ARuleId)] ->
     IO DisjointTestState
 initDisjointTestState str errh flags ds avis rs = do
-    let supportMap = buildSupportMap ds avis rs
+    let meta = buildDisjointMeta ds avis rs
     case (satBackend flags) of
       SAT_Yices -> do
           yices_state <- Yices.initYState str flags True ds avis rs
-          return (DTS_Yices supportMap yices_state)
+          return (DTS_Yices meta yices_state)
       SAT_STP -> do
           stp_state <- STP.initSState str flags True ds avis rs
-          return (DTS_STP supportMap stp_state)
+          return (DTS_STP meta stp_state)
 
 
 addADefToDisjointTestState :: DisjointTestState -> [ADef] ->
                               IO DisjointTestState
-addADefToDisjointTestState (DTS_Yices m yices_state) ds = do
+addADefToDisjointTestState (DTS_Yices meta yices_state) ds = do
     yices_state' <- Yices.addADefToYState yices_state ds
-    return (DTS_Yices m yices_state')
-addADefToDisjointTestState (DTS_STP m stp_state) ds = do
+    let idMap' = foldl' (\m d@(ADef i _ _ _) -> M.insert i d m) (dmIdToDef meta) ds
+    return (DTS_Yices (meta { dmIdToDef = idMap' }) yices_state')
+addADefToDisjointTestState (DTS_STP meta stp_state) ds = do
     stp_state' <- STP.addADefToSState stp_state ds
-    return (DTS_STP m stp_state')
+    let idMap' = foldl' (\m d@(ADef i _ _ _) -> M.insert i d m) (dmIdToDef meta) ds
+    return (DTS_STP (meta { dmIdToDef = idMap' }) stp_state')
 
 -- -------------------------
 
+-- Fast syntactic disjointness / satisfiability check for arbitrary AExpr pairs.
+-- Returns:
+--   Just True  -> provably disjoint (UNSAT)
+--   Just False -> provably non-disjoint (SAT: all conjuncts are consistent 0-ary leaf pins)
+--   Nothing    -> inconclusive, fall back to SMT solver
+fastCheckDisjointExprs :: DisjointMeta -> AExpr -> AExpr -> Maybe Bool
+fastCheckDisjointExprs meta e1 e2
+  | isFalse e1 || isFalse e2 = Just True
+  | isTrue e1 && isTrue e2   = Just False
+  | isDirectNeg e1 e2        = Just True
+  | otherwise =
+      let (_, _, _, _, unsat, allPin, _) =
+              collectLeafFacts (dmIdToDef meta) (dmPortMap meta) [e1, e2]
+      in  if unsat
+          then Just True
+          else if allPin
+               then Just False
+               else Nothing
+  where
+    isDirectNeg (APrim _ _ PrimBNot [x]) y = x == y
+    isDirectNeg x (APrim _ _ PrimBNot [y]) = x == y
+    isDirectNeg _ _                        = False
+
 checkDisjointExpr :: DisjointTestState -> AExpr -> AExpr ->
                      IO (Maybe Bool, DisjointTestState)
-checkDisjointExpr (DTS_Yices m yices_state) e1 e2 = do
-    (res, yices_state') <- Yices.checkDisjointExpr yices_state e1 e2
-    return (res, DTS_Yices m yices_state')
-checkDisjointExpr (DTS_STP m stp_state) e1 e2 = do
-    (res, stp_state') <- STP.checkDisjointExpr stp_state e1 e2
-    return (res, DTS_STP m stp_state')
+checkDisjointExpr dts e1 e2 =
+    case fastCheckDisjointExprs (getMeta dts) e1 e2 of
+      Just b  -> return (Just b, dts)
+      Nothing ->
+        case dts of
+          DTS_Yices meta yices_state -> do
+              (res, yices_state') <- Yices.checkDisjointExpr yices_state e1 e2
+              return (res, DTS_Yices meta yices_state')
+          DTS_STP meta stp_state -> do
+              (res, stp_state') <- STP.checkDisjointExpr stp_state e1 e2
+              return (res, DTS_STP meta stp_state')
 
--- When testing conditions on methods inside one rule (or two rules),
--- we also want to consider the predicates of the rules; the conditions
--- on the methods might not be disjoint, but are disjoint when the rule
--- condition is True.
---
--- XXX We assume that it's easier to test without the predicates first,
--- XXX then test again if that reports not-disjoint.
---
--- XXX For tests within the same rule, might it be cheaper to assert
--- XXX the predicate once?  Particularly if this function is being
--- XXX called many times for the same rule?
---
--- XXX This function could take the rule Ids as arguments, and look up
--- XXX the predicate from the state.
---
 checkDisjointExprWithCtx ::
     DisjointTestState -> AExpr -> AExpr -> AExpr -> AExpr ->
     IO (Maybe Bool, DisjointTestState)
-checkDisjointExprWithCtx dts ctx1 ctx2 e1 e2 = do
-    (res, dts') <- checkDisjointExpr dts e1 e2
-    case res of
-      Just True -> return (res, dts')
-      _ -> do -- try again but with the context included
-              let e1' = aAnd ctx1 e1
-                  e2' = aAnd ctx2 e2
-              checkDisjointExpr dts' e1' e2'
+checkDisjointExprWithCtx dts ctx1 ctx2 e1 e2
+  | isTrue e1 && isTrue e2 = checkDisjointExpr dts ctx1 ctx2
+  | otherwise = do
+      (res, dts') <- checkDisjointExpr dts e1 e2
+      case res of
+        Just True -> return (res, dts')
+        _ -> do -- try again but with the context included
+                let e1' = aAnd ctx1 e1
+                    e2' = aAnd ctx2 e2
+                checkDisjointExpr dts' e1' e2'
 
 -- -------------------------
 
 genDisjointSet :: DisjointTestState -> [ARuleId] -> [ASchedulePragma] ->
                   IO (S.Set (ARuleId, ARuleId), DisjointTestState)
 genDisjointSet dt_state ruleNames pragmas = do
-  let me_state = makeMETest pragmas
+  let meta = getMeta dt_state
+      rfMap = dmRuleFacts meta
+      ruleVec = IM.fromList (zip [0..] ruleNames)
+      ruleIdxMap = M.fromList (zip ruleNames [0..])
+      numRules = IM.size ruleVec
 
-      addResult :: S.Set (ARuleId, ARuleId) -> (ARuleId, ARuleId) -> Maybe Bool -> S.Set (ARuleId, ARuleId)
-      addResult rset (r1,r2) (Just True) = S.insert (r1,r2) (S.insert (r2,r1) rset)
-      addResult rset _ _                 = rset
+      -- Step 1: Insert all SPMutuallyExclusive pragma pairs directly (O(|ME pairs|))
+      mePairs = extractPragmaMEPairs ruleIdxMap pragmas
+      rset0 = foldl' (\s (r1, r2) ->
+                         if r1 == r2
+                         then s
+                         else S.insert (r1, r2) (S.insert (r2, r1) s))
+                     S.empty mePairs
 
-      foldFn (rset, st) p =
-          case (checkMERulePair me_state p) of
-            res@(Just _) -> let rset' = addResult rset p res
-                            in  return (rset', st)
-            _            -> do (res, st') <- checkDisjointRulePairTop st p
-                               let rset' = addResult rset p res
-                               return (rset', st')
+      lookupFact :: Int -> RuleFact
+      lookupFact i =
+          let r = ruleVec IM.! i
+          in  M.findWithDefault emptyRuleFact r rfMap
 
-  (res, dt_state') <- foldM foldFn (S.empty, dt_state) (uniquePairs ruleNames)
+      -- Step 2: Determine individual rule satisfiability for rules that are not
+      -- trivially SAT (all-pinned consistent) and not trivially UNSAT.
+      -- A rule with rfAllPinned == True && not rfTrivUnsat is guaranteed SAT.
+      checkOneRuleSat (unsatSet, unknownSet, st) i =
+          let rf = lookupFact i
+          in  if rfTrivUnsat rf
+              then return (IS.insert i unsatSet, unknownSet, st)
+              else if rfAllPinned rf || S.null (rfSupport rf)
+                   then return (unsatSet, unknownSet, st)
+                   else do
+                     let r = ruleVec IM.! i
+                     (res, st') <- checkDisjointRulePair st (r, r)
+                     case res of
+                       Just True  -> return (IS.insert i unsatSet, unknownSet, st')
+                       Just False -> return (unsatSet, unknownSet, st')
+                       Nothing    -> return (unsatSet, IS.insert i unknownSet, st')
 
-  return (res, dt_state')
+  (unsatRules, unknownRules, dt_state1) <-
+      foldM checkOneRuleSat (IS.empty, IS.empty, dt_state) [0 .. numRules - 1]
 
+  -- Step 3: Build inverted indices over ASupport leaves.
+  --   * allByLeaf:    leaf -> rules whose full support contains leaf (only used for unsat/unknown rules)
+  --   * freeByLeaf:   leaf -> SAT rules with leaf in rfFreeSupport
+  --   * pinnedByLeaf: leaf -> Map Integer [Int] (SAT rules pinning leaf == val)
+  let addRuleToIdx (freeMap, pinMap, allMap) i =
+          let rf = lookupFact i
+              allMap' = if IS.null unsatRules && IS.null unknownRules
+                        then allMap
+                        else S.foldl' (\m l -> M.insertWith (++) l [i] m) allMap (rfSupport rf)
+          in  if IS.member i unsatRules || IS.member i unknownRules
+              then (freeMap, pinMap, allMap')
+              else let freeMap' = S.foldl' (\m l -> M.insertWith (++) l [i] m) freeMap (rfFreeSupport rf)
+                       pinMap'  = M.foldlWithKey'
+                                    (\m l v -> M.insertWith (M.unionWith (++)) l (M.singleton v [i]) m)
+                                    pinMap (rfPinned rf)
+                   in  (freeMap', pinMap', allMap')
 
-supportIntersects :: DSupportMap -> (ARuleId, ARuleId) -> Bool
-supportIntersects m (r1, r2) = S.null $ S.intersection s1 s2
-    where s1 = lookupSupport m r1
-          s2 = lookupSupport m r2
+      (freeByLeaf, pinnedByLeaf, allByLeaf) =
+          foldl' addRuleToIdx (M.empty, M.empty, M.empty) [0 .. numRules - 1]
 
+      -- Step 4a: Pairs from definitely UNSAT rules (any rule sharing any support leaf with an UNSAT rule
+      -- is immediately disjoint, matching original supportIntersects + SAT behavior).
+      rset1 = IS.foldl' (\acc i ->
+                  let r1 = ruleVec IM.! i
+                      rf1 = lookupFact i
+                      peers = S.foldl' (\ps l ->
+                                  foldl' (flip IS.insert) ps (M.findWithDefault [] l allByLeaf))
+                                IS.empty (rfSupport rf1)
+                  in  IS.foldl' (\s j ->
+                          if j == i then s
+                          else let r2 = ruleVec IM.! j
+                               in  S.insert (r1, r2) (S.insert (r2, r1) s))
+                        acc peers)
+                rset0 unsatRules
 
-checkDisjointRulePairTop :: DisjointTestState -> (ARuleId, ARuleId) ->
-                         IO (Maybe Bool, DisjointTestState)
-checkDisjointRulePairTop s p = do
-  let dis = supportIntersects (getSupportMap s) p
-  if (dis) then return (Just False,s)
-    else do checkDisjointRulePair s p
-  -- Self check code.....
-  -- (res, s') <-checkDisjointRulePair s p
-  -- when (dis && (res /= Just False)) $ do
-  --   putStrLn $ "DIS " ++ ppReadable p ++ " --> " ++ ppReadable (res, dis)
-  --   putStrLn $ "XXXXXX " ++ ppReadable (getSupportMap s)
-  --   putStrLn $ "XXXXXX " ++ ppReadable res
-  --   fail "bad disjoint map"
-  -- return (res, s')
+      -- Step 4b: Pairs from conflicting pinned leaf values (rfPinned r1 ! l /= rfPinned r2 ! l).
+      -- Guaranteed disjoint without any SAT call!
+      addDiffValPairs acc valMap =
+          let groups = M.elems valMap
+              go s [] = s
+              go s (g:gs) =
+                  let s' = foldl' (\s1 i ->
+                              let r1 = ruleVec IM.! i
+                              in  foldl' (\s2 g2 ->
+                                      foldl' (\s3 j ->
+                                          let r2 = ruleVec IM.! j
+                                          in  S.insert (r1, r2) (S.insert (r2, r1) s3))
+                                        s2 g2)
+                                    s1 gs)
+                            s g
+                  in  go s' gs
+          in  if M.size valMap <= 1 then acc else go acc groups
+
+      rset2 = M.foldl' addDiffValPairs rset1 pinnedByLeaf
+
+      -- Step 5: Collect candidate pairs that require SAT (or syntactic) checking.
+      -- Store as IntMap IntSet (i -> {j | j > i}) to deduplicate in O(1) per pair.
+      insertCandPair :: IM.IntMap IS.IntSet -> Int -> Int -> IM.IntMap IS.IntSet
+      insertCandPair m a b
+        | a == b    = m
+        | a < b     = IM.insertWith IS.union a (IS.singleton b) m
+        | otherwise = IM.insertWith IS.union b (IS.singleton a) m
+
+      -- 5a: Pairs sharing a leaf in rfFreeSupport (free-free) and (free-pinned)
+      addFreeLeafCands acc leaf freeRs =
+          let -- free-free pairs
+              goFF m [] = m
+              goFF m (i:is) =
+                  let m' = foldl' (\acc' j -> insertCandPair acc' i j) m is
+                  in  goFF m' is
+              acc1 = goFF acc freeRs
+              -- free-pinned pairs on the same leaf
+              pinGroups = M.elems (M.findWithDefault M.empty leaf pinnedByLeaf)
+              acc2 = foldl' (\m1 i ->
+                         foldl' (\m2 grp ->
+                             foldl' (\m3 j -> insertCandPair m3 i j) m2 grp)
+                           m1 pinGroups)
+                       acc1 freeRs
+          in  acc2
+
+      candMap0 = M.foldlWithKey' addFreeLeafCands IM.empty freeByLeaf
+
+      -- 5b: Pairs involving unknown-satisfiability rules (conservative fallback)
+      candMap = IS.foldl' (\acc i ->
+                    let rf1 = lookupFact i
+                        peers = S.foldl' (\ps l ->
+                                    foldl' (flip IS.insert) ps (M.findWithDefault [] l allByLeaf))
+                                  IS.empty (rfSupport rf1)
+                    in  IS.foldl' (\m j -> insertCandPair m i j) acc peers)
+                  candMap0 unknownRules
+
+      -- Step 6: Check remaining candidate pairs (skipping those already in rset2,
+      -- then syntactic pre-filter, then SAT solver).
+      syntacticDisjointRules rf1 rf2 =
+          not (S.disjoint (rfPosDefs rf1) (rfNegDefs rf2))
+          || not (S.disjoint (rfNegDefs rf1) (rfPosDefs rf2))
+          || hasConflictingMap (rfExprEqs rf1) (rfExprEqs rf2)
+
+      checkCandPair (rset, st) (i, j) =
+          let r1 = ruleVec IM.! i
+              r2 = ruleVec IM.! j
+          in  if S.member (r1, r2) rset
+              then return (rset, st)
+              else let rf1 = lookupFact i
+                       rf2 = lookupFact j
+                   in  if syntacticDisjointRules rf1 rf2
+                       then return (S.insert (r1, r2) (S.insert (r2, r1) rset), st)
+                       else do
+                         (res, st') <- checkDisjointRulePair st (r1, r2)
+                         let rset' = case res of
+                                       Just True -> S.insert (r1, r2) (S.insert (r2, r1) rset)
+                                       _         -> rset
+                         return (rset', st')
+
+      candPairs = [ (i, j) | (i, js) <- IM.toList candMap, j <- IS.toList js ]
+
+  (rsetFinal, dt_state2) <- foldM checkCandPair (rset2, dt_state1) candPairs
+  return (rsetFinal, dt_state2)
 
 
 checkDisjointRulePair :: DisjointTestState -> (ARuleId, ARuleId) ->
                          IO (Maybe Bool, DisjointTestState)
-checkDisjointRulePair s@(DTS_Yices m yices_state) p = do
+checkDisjointRulePair (DTS_Yices meta yices_state) p = do
     (res, yices_state') <- Yices.checkDisjointRulePair yices_state p
-    return (res, DTS_Yices m yices_state')
-checkDisjointRulePair s@(DTS_STP m stp_state) p = do
+    return (res, DTS_Yices meta yices_state')
+checkDisjointRulePair (DTS_STP meta stp_state) p = do
     (res, stp_state') <- STP.checkDisjointRulePair stp_state p
-    return (res, DTS_STP m stp_state')
+    return (res, DTS_STP meta stp_state')
 
 -- -------------------------
 
-type MEMap  = M.Map ARuleId [Integer] -- map rid to a list of me sets
-type METest = M.Map (Integer,Integer) (Maybe Bool)
-
-
-checkMERulePair :: (MEMap, METest) -> (ARuleId,ARuleId) -> Maybe Bool
-checkMERulePair (me_map, me_test) (rule1,rule2) =
-  case (M.lookup rule1 me_map, M.lookup rule2 me_map) of
-          (Just nums1, Just nums2) -> checkMEPairs me_test nums1 nums2
-          _                        -> Nothing
-
-checkMEPairs :: METest -> [Integer] -> [Integer] -> Maybe Bool
-checkMEPairs me_test [] _  = Nothing
-checkMEPairs me_test _  [] = Nothing
-checkMEPairs me_test (num1:rest) nums2 =
-      let fn [] = Nothing
-          fn (num2:rest) = case (M.lookup (ordPair (num1, num2)) me_test) of
-                             (Just res) -> res
-                             _          -> fn rest
-      in  case (fn nums2) of
-            (Just y) -> (Just y)
-            _        -> checkMEPairs me_test rest nums2
-
-
-makeMETest :: [ASchedulePragma] -> (MEMap, METest)
-makeMETest spms = fst $ foldl addMESPM ((M.empty, M.empty), 0) spms
-
-addMESPM :: ((MEMap, METest), Integer) -> ASchedulePragma ->
-            ((MEMap, METest), Integer)
-addMESPM s (SPMutuallyExclusive ids) = addMEIds s ids
-addMESPM s _ = s
-
-addMEIds :: ((MEMap, METest), Integer) -> [[ARuleId]] ->
-            ((MEMap, METest), Integer)
-addMEIds s idss =
-  let -- XXX this is also in ASchedule
-      mkMEPairs [] = []
-      mkMEPairs ([]:rest) = mkMEPairs rest
-      mkMEPairs (ids:rest) = [(ids, r) | r <- rest] ++ (mkMEPairs rest)
-
-      addMEPair (ids0, ids1) ((me_map, me_test), num) =
-          let me_map1 = foldl (addMEId num) me_map ids0
-              me_map2 = foldl (addMEId (num+1)) me_map1 ids1
-              me_test1 = M.insert (num, num+1) (Just True) me_test
-          in  ((me_map2, me_test1), num+2)
-  in
-      foldr addMEPair s (mkMEPairs idss)
-
-addMEId :: Integer -> MEMap -> ARuleId -> MEMap
-addMEId num me_map id = do
-  case (M.lookup id me_map) of
-      Just nums -> M.insert id (num:nums) me_map
-      Nothing   -> M.insert id [num]      me_map
+extractPragmaMEPairs :: M.Map ARuleId Int -> [ASchedulePragma] -> [(ARuleId, ARuleId)]
+extractPragmaMEPairs ruleIdxMap spms = concatMap goPragma spms
+  where
+    goPragma (SPMutuallyExclusive idss) = goGroups idss
+    goPragma _                          = []
+    goGroups [] = []
+    goGroups ([]:rest) = goGroups rest
+    goGroups (ids:rest) =
+        let validIds = filter (`M.member` ruleIdxMap) ids
+            otherIds = [ r | grp <- rest, r <- grp, M.member r ruleIdxMap ]
+        in  [ (r1, r2) | r1 <- validIds, r2 <- otherIds ] ++ goGroups rest
 
 -- -------------------------
--- Disjoint testing can be avoided if there is no overlap i the logic cones of each rule,
--- that is f(as) == 1 and g(bs) == 1 can be satisfied if set as /= set bs
--- we build a map containing the support set (as, bs) for each Aid,  rule
-type DSupportMap =  M.Map AId (S.Set ASupport)
+-- Support map and structural fact extraction
+
+type DSupportMap = M.Map AId (S.Set ASupport)
 data ASupport = DMethod AId AId -- state port
                 | DLeaf AId
                 | DDef ADef AId
@@ -229,6 +344,8 @@ data ASupport = DMethod AId AId -- state port
                 | DTask AId
                 deriving (Show, Eq, Ord)
 
+emptyRuleFact :: RuleFact
+emptyRuleFact = RuleFact S.empty M.empty S.empty S.empty S.empty M.empty False True
 
 isLeafDef :: ASupport -> Bool
 isLeafDef (DMethod _ _)  = True
@@ -242,46 +359,155 @@ lookupSupport m d = M.findWithDefault err d m
     where err = error $ "DisjointTests findSupport, bad lookup: " ++ show d
                 ++ "\n" ++ show m
 
-buildSupportMap :: [ADef] -> [AVInst] -> [(ARuleId, [AExpr], Maybe ARuleId)] -> DSupportMap
-buildSupportMap adefs avis rs = --trace ("XXX support map:" ++ ppReadable res) $
-                                res
+hasConflictingMap :: (Ord k, Eq v) => M.Map k v -> M.Map k v -> Bool
+hasConflictingMap m1 m2
+  | M.null m1 || M.null m2 = False
+  | M.size m1 <= M.size m2 =
+      M.foldrWithKey (\k v acc -> acc || case M.lookup k m2 of
+                                           Just v2 -> v /= v2
+                                           Nothing -> False) False m1
+  | otherwise = hasConflictingMap m2 m1
+
+-- Resolve an expression to a 0-ary ASupport leaf (following ASDef aliases).
+-- Only 0-ary leaves (no method call arguments) can be safely pinned as constants.
+exprToLeaf :: M.Map AId ADef -> M.Map AId VModInfo -> Int -> AExpr -> Maybe ASupport
+exprToLeaf _ _ 0 _ = Nothing
+exprToLeaf idToDef portMap depth (ASDef _ i) =
+    case M.lookup i idToDef of
+      Just (ADef _ _ rhs _) -> exprToLeaf idToDef portMap (depth - 1) rhs
+      Nothing               -> Nothing
+exprToLeaf _ portMap _ e@(AMethCall { ae_args = [] }) =
+    case getMethodOutputPorts portMap (ae_objid e) (ameth_id e) of
+      [vlogport] -> Just (DMethod (ae_objid e) vlogport)
+      _          -> Nothing
+exprToLeaf _ portMap _ e@(AMethValue {}) =
+    case getMethodOutputPorts portMap (ae_objid e) (ameth_id e) of
+      [vlogport] -> Just (DMethod (ae_objid e) vlogport)
+      _          -> Nothing
+exprToLeaf _ portMap _ (ATupleSel _ e@(AMethCall { ae_args = [] }) idx) =
+    let ports = getMethodOutputPorts portMap (ae_objid e) (ameth_id e)
+    in  Just (DMethod (ae_objid e) (genericIndex ports (idx - 1)))
+exprToLeaf _ portMap _ (ATupleSel _ e@(AMethValue {}) idx) =
+    let ports = getMethodOutputPorts portMap (ae_objid e) (ameth_id e)
+    in  Just (DMethod (ae_objid e) (genericIndex ports (idx - 1)))
+exprToLeaf _ _ _ (ASPort { ae_objid = i })            = Just (DLeaf i)
+exprToLeaf _ _ _ (ASParam { ae_objid = i })           = Just (DLeaf i)
+exprToLeaf _ _ _ (ATaskValue { ae_objid = i })        = Just (DTask i)
+exprToLeaf _ _ _ (AMGate { ae_objid = i, ae_clkid = clk }) = Just (DClkGate i clk)
+exprToLeaf _ _ _ _                                    = Nothing
+
+-- Collect pinned 0-ary leaf assignments, positive/negative def IDs, expression
+-- equalities, syntactic UNSAT flag, and whether all conjuncts were pure 0-ary leaf pins.
+collectLeafFacts :: M.Map AId ADef -> M.Map AId VModInfo -> [AExpr] ->
+                    (M.Map ASupport Integer, S.Set AId, S.Set AId, M.Map AExpr Integer, Bool, Bool, S.Set AId)
+collectLeafFacts idToDef portMap es0 =
+    foldl' go (M.empty, S.empty, S.empty, M.empty, False, True, S.empty) es0
   where
-    res = foldl generator M.empty [(id,es) | (id,es,_) <- rs]
-    --
-    idToDef:: M.Map AId ADef
-    idToDef     = M.fromList [ (id, def) | def@(ADef id _ _ _) <- adefs]
+    insertPin k v m u =
+        case M.lookup k m of
+          Just v0 -> (m, u || v0 /= v)
+          Nothing -> (M.insert k v m, u)
+
+    go st@(_, _, _, _, True, _, _) _ = st
+    go st e
+      | isFalse e = let (pin, p, n, eqs, _, _, vis) = st in (pin, p, n, eqs, True, False, vis)
+      | isTrue e  = st
+    go (pin, p, n, eqs, u, ap, vis) (ASDef _ i) =
+        let u' = u || S.member i n
+            p' = S.insert i p
+        in  if u' || S.member i vis
+            then (pin, p', n, eqs, u', ap, vis)
+            else case M.lookup i idToDef of
+                   Just (ADef _ _ rhs _) -> go (pin, p', n, eqs, u', ap, S.insert i vis) rhs
+                   Nothing               -> (pin, p', n, eqs, u', False, S.insert i vis)
+    go st (APrim _ _ PrimBAnd es) = foldl' go st es
+    go (pin, p, n, eqs, u, ap, vis) (APrim _ _ PrimBNot [inner])
+      | isTrue inner  = (pin, p, n, eqs, True, False, vis)
+      | isFalse inner = (pin, p, n, eqs, u, ap, vis)
+      | APrim _ _ PrimBNot [inner2] <- inner = go (pin, p, n, eqs, u, ap, vis) inner2
+      | otherwise =
+          let (n', u1) = case inner of
+                           ASDef _ i -> (S.insert i n, u || S.member i p)
+                           _         -> (n, u)
+          in  case inner of
+                ASDef _ i | Just (ADef _ _ (APrim _ _ PrimBNot [inner2]) _) <- M.lookup i idToDef ->
+                    go (pin, p, n', eqs, u1, ap, vis) inner2
+                _ -> case exprToLeaf idToDef portMap 8 inner of
+                       Just leaf ->
+                           let (pin', u2) = insertPin leaf 0 pin u1
+                           in  (pin', p, n', eqs, u2, ap, vis)
+                       Nothing ->
+                           let (eqs', u2) = insertPin inner 0 eqs u1
+                           in  (pin, p, n', eqs', u2, False, vis)
+    go (pin, p, n, eqs, u, ap, vis) (APrim _ _ PrimEQ [lhs, ASInt _ _ (IntLit _ _ v)]) =
+        let (eqs', u1) = insertPin lhs v eqs u
+        in  case exprToLeaf idToDef portMap 8 lhs of
+              Just leaf ->
+                  let (pin', u2) = insertPin leaf v pin u1
+                  in  (pin', p, n, eqs', u2, ap, vis)
+              Nothing -> (pin, p, n, eqs', u1, False, vis)
+    go (pin, p, n, eqs, u, ap, vis) (APrim _ _ PrimEQ [ASInt _ _ (IntLit _ _ v), rhs]) =
+        let (eqs', u1) = insertPin rhs v eqs u
+        in  case exprToLeaf idToDef portMap 8 rhs of
+              Just leaf ->
+                  let (pin', u2) = insertPin leaf v pin u1
+                  in  (pin', p, n, eqs', u2, ap, vis)
+              Nothing -> (pin, p, n, eqs', u1, False, vis)
+    go (pin, p, n, eqs, u, ap, vis) e =
+        case exprToLeaf idToDef portMap 8 e of
+          Just leaf ->
+              let (pin', u1) = insertPin leaf 1 pin u
+              in  (pin', p, n, eqs, u1, ap, vis)
+          Nothing ->
+              let (eqs', u1) = insertPin e 1 eqs u
+              in  (pin, p, n, eqs', u1, False, vis)
+
+buildDisjointMeta :: [ADef] -> [AVInst] -> [(ARuleId, [AExpr], Maybe ARuleId)] -> DisjointMeta
+buildDisjointMeta adefs avis rs =
+    DisjointMeta { dmSupportMap = supportMap
+                 , dmRuleFacts  = ruleFacts
+                 , dmIdToDef    = idToDef
+                 , dmPortMap    = portMap
+                 }
+  where
+    idToDef :: M.Map AId ADef
+    idToDef = M.fromList [ (i, def) | def@(ADef i _ _ _) <- adefs ]
+
     err i = error $ "DisjointTest::buildSupportMap Invalid lookup in idtodefmap: " ++ show i ++ "\n" ++ show idToDef
-    --
+
     portMap :: M.Map AId VModInfo
-    portMap = M.fromList [(avi_vname avi, avi_vmi avi) | avi <- avis]
-    --
-    generator :: (AExprs a) => DSupportMap -> (AId,a) -> DSupportMap
-    generator m (id, es) | M.member id m = m
-                         | otherwise = m''
+    portMap = M.fromList [ (avi_vname avi, avi_vmi avi) | avi <- avis ]
+
+    supportMap :: DSupportMap
+    supportMap = foldl' generator M.empty [ (i, es) | (i, es, _) <- rs ]
+
+    generator :: (AExprs a) => DSupportMap -> (AId, a) -> DSupportMap
+    generator m (i, es)
+      | M.member i m = m
+      | otherwise    = m''
       where
         fanins = findAExprs findSupport es
-        faninIds = [ id | (DDef def id) <- fanins]
-        m' = foldl generator m [ (id,def) | (DDef def id) <- fanins]
-        --
+        faninIds = [ di | (DDef _ di) <- fanins ]
+        m' = foldl' generator m [ (di, def) | (DDef def di) <- fanins ]
         localSupports = S.fromList $ filter isLeafDef fanins
         childSupports = S.unions $ map (lookupSupport m') faninIds
-        m'' = M.insert id (localSupports `S.union` childSupports) m'
-    --
-    findSupport                                          :: AExpr -> [ASupport]
-    findSupport e@(ASDef _ i)                            = [DDef def i]
+        m'' = M.insert i (localSupports `S.union` childSupports) m'
+
+    findSupport :: AExpr -> [ASupport]
+    findSupport (ASDef _ i) = [DDef def i]
         where def = M.findWithDefault (err i) i idToDef
-    findSupport e@(APrim { ae_args = es})                = findAExprs findSupport es
-    findSupport e@(AMethCall {ae_args = es})             =
+    findSupport (APrim { ae_args = es }) = findAExprs findSupport es
+    findSupport e@(AMethCall { ae_args = es }) =
       case getMethodOutputPorts portMap (ae_objid e) (ameth_id e) of
         [vlogport] -> findAExprs findSupport es ++ [DMethod (ae_objid e) vlogport]
         ports -> internalError ("buildSupportMap: unexpected output ports: "
                                 ++ ppReadable (ae_objid e, ameth_id e, ports))
-    findSupport e@(AMethValue {})                        =
+    findSupport e@(AMethValue {}) =
       case getMethodOutputPorts portMap (ae_objid e) (ameth_id e) of
         [vlogport] -> [DMethod (ae_objid e) vlogport]
         ports -> internalError ("buildSupportMap: unexpected output ports: "
                                 ++ ppReadable (ae_objid e, ameth_id e, ports))
-    findSupport (ATupleSel _ e@(AMethCall {ae_args = es}) idx) =
+    findSupport (ATupleSel _ e@(AMethCall { ae_args = es }) idx) =
         findAExprs findSupport es ++ [DMethod (ae_objid e) vlogport]
         where
           ports = getMethodOutputPorts portMap (ae_objid e) (ameth_id e)
@@ -291,19 +517,38 @@ buildSupportMap adefs avis rs = --trace ("XXX support map:" ++ ppReadable res) $
         where
           ports = getMethodOutputPorts portMap (ae_objid e) (ameth_id e)
           vlogport = genericIndex ports (idx - 1)
-    findSupport e@(ANoInlineFunCall{ ae_args = es})      = findAExprs findSupport es
-    findSupport e@(ATaskValue {ae_objid=id})             = [DTask id]
-    findSupport e@(ASPort {ae_objid = id})               = [DLeaf id]
-    findSupport e@(ASParam {ae_objid = id})              = [DLeaf id]
-    findSupport e@(ASInout {ae_expi = aio})              = findAExprs findSupport wires
-        where wires = ainout_wire aio
-    findSupport e@(AMGate {ae_objid = id, ae_clkid=clk}) = [DClkGate id clk]
-    findSupport _                                        = []
+    findSupport (ANoInlineFunCall { ae_args = es }) = findAExprs findSupport es
+    findSupport (ATaskValue { ae_objid = i })       = [DTask i]
+    findSupport (ASPort { ae_objid = i })           = [DLeaf i]
+    findSupport (ASParam { ae_objid = i })          = [DLeaf i]
+    findSupport (ASInout { ae_expi = aio })         = findAExprs findSupport (ainout_wire aio)
+    findSupport (AMGate { ae_objid = i, ae_clkid = clk }) = [DClkGate i clk]
+    findSupport _                                   = []
+
+    ruleFacts :: M.Map ARuleId RuleFact
+    ruleFacts = M.fromList [ (rid, buildRuleFact rid es) | (rid, es, _) <- rs ]
+
+    buildRuleFact :: ARuleId -> [AExpr] -> RuleFact
+    buildRuleFact rid es0 =
+        let sup = M.findWithDefault S.empty rid supportMap
+            (pin, posD, negD, eqs, unsat, allPin, _) =
+                collectLeafFacts idToDef portMap es0
+            freeSup = S.difference sup (M.keysSet pin)
+        in  RuleFact
+              { rfSupport     = sup
+              , rfPinned      = pin
+              , rfFreeSupport = freeSup
+              , rfPosDefs     = posD
+              , rfNegDefs     = negD
+              , rfExprEqs     = eqs
+              , rfTrivUnsat   = unsat
+              , rfAllPinned   = allPin
+              }
 
 -- -------------------------
-getSupportMap :: DisjointTestState -> DSupportMap
-getSupportMap (DTS_Yices m _) = m
-getSupportMap (DTS_STP m _)   = m
+getMeta :: DisjointTestState -> DisjointMeta
+getMeta (DTS_Yices meta _) = meta
+getMeta (DTS_STP meta _)   = meta
 
 
 instance PPrint ASupport where
