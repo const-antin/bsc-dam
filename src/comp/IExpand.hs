@@ -1669,22 +1669,19 @@ updNStateVars n = do
 -- inside ICStateVar in ISyntaxSubst.
 chkStateVarTypes :: Id -> IType -> [[IType]] -> G ()
 chkStateVarTypes i t tss = do
-    checked <- isStateVarTypesChecked t tss
-    when (not checked) $ do
-        let allTypes = t : concat tss
-            ftvs = S.unions (map fTVars allTypes)
-            atfs = concatMap findATFs allTypes
-        when (not (S.null ftvs)) $
-            internalError $ "IExpand.newState: state variable " ++
-                ppReadable i ++ " has free type variables: " ++
-                ppReadable (S.toList ftvs) ++
-                " in types: " ++ ppReadable allTypes
-        when (not (null atfs)) $
-            internalError $ "IExpand.newState: state variable " ++
-                ppReadable i ++ " has unevaluated type functions: " ++
-                ppReadable atfs ++
-                " in types: " ++ ppReadable allTypes
-        markStateVarTypesChecked t tss
+    let allTypes = t : concat tss
+        ftvs = S.unions (map fTVars allTypes)
+        atfs = concatMap findATFs allTypes
+    when (not (S.null ftvs)) $
+        internalError $ "IExpand.newState: state variable " ++
+            ppReadable i ++ " has free type variables: " ++
+            ppReadable (S.toList ftvs) ++
+            " in types: " ++ ppReadable allTypes
+    when (not (null atfs)) $
+        internalError $ "IExpand.newState: state variable " ++
+            ppReadable i ++ " has unevaluated type functions: " ++
+            ppReadable atfs ++
+            " in types: " ++ ppReadable allTypes
   where
     findATFs :: IType -> [IType]
     findATFs ty@(ITAp _ _)
@@ -1724,15 +1721,12 @@ newState b ui t tss vi ns es = do
                    output_resets = out_reset_info } = vRst vi
 
        -- group clocks by domain, using bidirectional edges
-       domain_groups
-         | null ancestors && null siblings = []
-         | otherwise =
-             let domain_edges = ancestors ++ map swap ancestors ++
-                                siblings  ++ map swap siblings
-                 domain_edges' = [(a, [b]) | (a, b) <- domain_edges]
-                 domain_graph = [(n,n,es) | (n, es) <- M.toList $ M.fromListWith (++) domain_edges']
-                 domain_sccs = stronglyConnComp domain_graph
-             in  [ vs | CyclicSCC vs <- domain_sccs ]
+       domain_edges = ancestors ++ map swap ancestors ++
+                      siblings  ++ map swap siblings
+       domain_edges' = [(a, [b]) | (a, b) <- domain_edges]
+       domain_graph = [(n,n,es) | (n, es) <- M.toList $ M.fromListWith (++) domain_edges']
+       domain_sccs = stronglyConnComp domain_graph
+       domain_groups = [ vs | CyclicSCC vs <- domain_sccs ]
 
        i0 = stateLocToId ns
        pos = getPosition i0 -- reasonable position for instantiation
@@ -2008,47 +2002,14 @@ convRules curClkRstn@(curClk, _) ns p0 e = do
     let p' = pConj p0 p
     case e' of
       (IAps (ICon _ (ICPrim { primOp = PrimJoinRules })) _ [r1, r2]) -> do
-        -- Flatten left/right nested PrimJoinRules trees so joining N rules is
-        -- O(N log N) instead of O(N^2 log N) via repeated iRUnion.
-        let collectJoin pAcc (IAps (ICon _ (ICPrim { primOp = PrimJoinRules })) _ [a, b]) acc = do
-              acc1 <- collectJoinExpr pAcc a acc
-              collectJoinExpr pAcc b acc1
-            collectJoin _ (ICon _ (ICPrim { primOp = PrimNoRules })) acc = return acc
-            collectJoin pAcc other acc = do
-              r <- convRulesEvaled curClkRstn ns pAcc other
-              case r of
-                IRules [] [] -> return acc
-                _            -> return (r : acc)
-            collectJoinExpr pAcc expr acc = do
-              (_, P pe expr') <- evalUH expr
-              collectJoin (pConj pAcc pe) expr' acc
-        revList <- collectJoin p' e' []
-        let rlist = reverse revList
-        case rlist of
-          []          -> return iREmpty
-          [r]         -> return r
-          (r0:rsRest) -> do
-            flags <- getFlags
-            if ruleNameCheck flags && all (\(IRules sps _) -> null sps) rlist
-              then do
-                let joinFast (!idSet, !nxtMap, accDL) r =
-                      let (idSet', nxtMap', IRules _ rs') = uniquifyNewRules idSet nxtMap r
-                      in  (idSet', nxtMap', accDL . (rs' ++))
-                    (_, _, rsDL) = foldl' joinFast (S.empty, M.empty, id) rlist
-                return (IRules [] (rsDL []))
-              else do
-                let joinSeq rAcc rNext = do
-                      suf <- getNewRuleSuffix
-                      let (suf', res, errs) = iRUnion flags suf rAcc rNext
-                      updNewRuleSuffix suf'
-                      deferErrors errs
-                      return res
-                foldM joinSeq r0 rsRest
-      _ -> convRulesEvaled curClkRstn ns p' e'
-
-convRulesEvaled :: (HClock, HReset) -> IStateLoc -> HPred -> HExpr -> G HRules
-convRulesEvaled curClkRstn@(curClk, _) ns p' e' =
-    case e' of
+        r1' <- convRules curClkRstn ns p' r1
+        r2' <- convRules curClkRstn ns p' r2
+        flags <- getFlags
+        suf <- getNewRuleSuffix
+        let (suf', res, errs) = iRUnion flags suf r1' r2'
+        updNewRuleSuffix suf'
+        deferErrors errs
+        return res
       (IAps (ICon _ (ICPrim { primOp = PrimJoinRulesPreempt })) _ [r1, r2]) -> do
         r1' <- convRules curClkRstn ns p' r1
         r2' <- convRules curClkRstn ns p' r2
