@@ -99,7 +99,7 @@ data SimModSegment =
 useModularSchedule :: Bool
 useModularSchedule = unsafePerformIO $ do
     mv <- lookupEnv "BSC_MODULAR_SCHEDULE"
-    return (mv == Just "1" || mv == Just "true")
+    return (mv /= Just "0" && mv /= Just "false")
 
 {-# NOINLINE useModularDebug #-}
 useModularDebug :: Bool

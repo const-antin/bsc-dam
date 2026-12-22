@@ -60,12 +60,13 @@ codeGenOptionDescr flags is_top =
                         (_, Just "true")  -> False
                         _                 -> True
           modSch  <- lookupEnv "BSC_MODULAR_SCHEDULE"
+          let isModular = modSch /= Just "0" && modSch /= Just "false"
           dirtySk <- lookupEnv "BSC_DIRTY_SKIP"
           splitP  <- lookupEnv "BSC_SPLIT_MOD_PARTS"
           hotOpt  <- lookupEnv "BSC_SIM_OPT_HOT"
           return $
             [ "no-vcd" | noVcd ] ++
-            [ "modular" | modSch == Just "1" ] ++
+            [ "modular" | isModular ] ++
             [ "no-dirty" | dirtySk == Just "0" ] ++
             [ "split=" ++ s | Just s <- [splitP] ] ++
             [ "hot-opt" | hotOpt == Just "1" ]
