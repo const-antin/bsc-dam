@@ -4182,23 +4182,46 @@ conflicts ncset us1 us2 =
 -- pick nodes to drop to make graph acyclic
 drops :: [(ARuleId, [ARuleId])] -> [(ARuleId, ARuleId, [Conflicts])]
 drops [] = []
-drops graph@(_:_) = concatMap dropsComp (scc graph)
-  where
-    mGraph = M.fromList graph
-    -- A singleton SCC cannot contain a cycle unless it has a self-loop
-    dropsComp [root] =
-        case M.lookup root mGraph of
-          Just children | root `elem` children -> [(root, root, [CCycle [root, root]])]
-          _ -> []
-    -- Restrict DFS to vertices within this multi-vertex SCC; edges leaving
-    -- the SCC can never return to it and thus cannot form a cycle.
-    dropsComp comp@(root:_:_) =
-        let compSet = S.fromList comp
-            subGraph = M.fromList
-                [ (v, filter (`S.member` compSet) (M.findWithDefault [] v mGraph))
-                | v <- comp ]
-        in  thd (drops' subGraph (S.singleton root) [root] S.empty root)
-    dropsComp [] = []
+drops graph@(_:_) =
+    let comps = scc graph
+        mGraph = M.fromList graph
+        multiVerts = S.fromList [ v | c@(_:_:_) <- comps, v <- c ]
+        selfLoops = [ (root, root, [CCycle [root, root]])
+                    | [root] <- comps
+                    , Just children <- [M.lookup root mGraph]
+                    , root `elem` children
+                    ]
+    in if S.null multiVerts
+       then selfLoops
+       else
+         -- Only vertices that can reach a multi-vertex SCC can ever discover
+         -- or participate in a multi-vertex cycle. Compute reverse reachability
+         -- from multiVerts in O(V+E) and restrict drops' to that subgraph.
+         let revGraph = foldl' (\m (u, vs) ->
+                                  foldl' (\m' v -> M.insertWith (++) v [u] m') m vs)
+                               M.empty graph
+             goReach seen [] = seen
+             goReach seen (q:qs) =
+                 let ps = filter (`S.notMember` seen) (M.findWithDefault [] q revGraph)
+                 in  goReach (foldl' (flip S.insert) seen ps) (ps ++ qs)
+             canReachMulti = goReach multiVerts (S.toList multiVerts)
+             prunedGraph = M.fromList
+                 [ (v, filter (`S.member` canReachMulti) (M.findWithDefault [] v mGraph))
+                 | v <- S.toList canReachMulti
+                 ]
+             multiDrops = concat
+                 [ thd (drops' prunedGraph (S.singleton root) [root] S.empty root)
+                 | (root:_) <- comps
+                 , S.member root canReachMulti
+                 ]
+             otherSelfLoops =
+                 [ (root, root, [CCycle [root, root]])
+                 | [root] <- comps
+                 , S.notMember root canReachMulti
+                 , Just children <- [M.lookup root mGraph]
+                 , root `elem` children
+                 ]
+         in  otherSelfLoops ++ multiDrops
 
 -- Conceptually, takes a graph and a list of nodes reached so far and returns a pair
 -- of a graph without cycles and a list of conflict edges used to

@@ -1037,8 +1037,20 @@ mkChildSchedCache child_abi child_csi =
         isMethSN sn = (getSchedNodeId sn) `S.member` child_meth_set
 
         child_smap = csi_sched_map child_csi
+        -- Contract method nodes when building non-method rule edges so that
+        -- transitive rule -> method -> rule constraints (e.g. Sched r -> unused_meth -> Exec r,
+        -- or seg_A -> unused_meth -> seg_B after modular summarization) are preserved even
+        -- when the parent module never calls that method.
+        methNonMethPriors = M.fromList
+            [ (m, stableOrdNub $ concatMap expandNonMeth (M.findWithDefault [] m child_smap))
+            | m <- M.keys child_smap
+            , isMethSN m
+            ]
+        expandNonMeth p
+          | isMethSN p = M.findWithDefault [] p methNonMethPriors
+          | otherwise  = [p]
         sched_rule_edges =
-            [ (n, filter (not . isMethSN) ns)
+            [ (n, stableOrdNub $ concatMap expandNonMeth ns)
             | (n, ns) <- M.toList child_smap
             , not (isMethSN n)
             ]
@@ -1250,7 +1262,11 @@ summarizeModuleCSI modName abi csi =
                                  expandSumNode u = [u]
                                  seg_exec_order = concatMap expandSumNode sum_topo
 
-                                 -- Local ME inhibitors across M's actual segment execution order
+                                 -- Local ME inhibitors across M's actual segment execution order,
+                                 -- plus exact node positions so BOTH directions of every mutually-exclusive
+                                 -- pair (Exec r1 < Sched r2 AND Sched r2 < Exec r1) are preserved in
+                                 -- sum_smap_final (preventing parent modules from reordering Exec r1
+                                 -- before Sched r2 when Sched r2 has no !WILL_FIRE_r1 inhibitor!).
                                  (_, revInhibs) = foldl' stepME (S.empty, []) seg_exec_order
                                    where
                                      stepME (seen, res) (Exec r) =
@@ -1267,62 +1283,81 @@ summarizeModuleCSI modName abi csi =
                                                 else (seen, (r, S.toList inh) : res)
                                  all_me_inhibs = M.fromList (reverse revInhibs)
 
-                                 -- Ensure any cross-segment ME inhibitor (r1 in Seg_a inhibits r2 in Seg_b)
-                                 -- adds the ordering edge Seg_a -> Seg_b into sum_smap ONLY when it cannot
-                                 -- create any new boundary-to-boundary path (after(a) <= after(b) &&
-                                 -- before(b) <= before(a)). If any cross-segment ME pair violates this,
-                                 -- promote only those offending internal rules to boundary nodes and retry!
-                                 ruleToSegIdx = M.fromList
-                                     [ (getSchedNodeId u, idx)
+                                 (execPos, schedPos) =
+                                     foldl' (\(ep, sp) (i, u) ->
+                                               case u of
+                                                 Exec r  -> (M.insert r i ep, sp)
+                                                 Sched r -> (ep, M.insert r i sp))
+                                            (M.empty, M.empty)
+                                            (zip ([0..] :: [Int]) seg_exec_order)
+
+                                 -- Key by full SchedNode (Sched r and Exec r may live in different segments!)
+                                 nodeToSegIdx = M.fromList
+                                     [ (u, idx)
                                      | (idx, _, us) <- indexedSegs
                                      , u <- us
                                      ]
-                                 isSafeMEEdge a_idx b_idx =
-                                     case (M.lookup a_idx segSigsByIdx, M.lookup b_idx segSigsByIdx) of
-                                       (Just (aftA, befA), Just (aftB, befB)) ->
-                                           IS.isSubsetOf aftA aftB && IS.isSubsetOf befB befA
+                                 isSafeMEEdge src_idx dst_idx =
+                                     case (M.lookup src_idx segSigsByIdx, M.lookup dst_idx segSigsByIdx) of
+                                       (Just (aftS, befS), Just (aftD, befD)) ->
+                                           IS.isSubsetOf aftS aftD && IS.isSubsetOf befD befS
                                        _ -> False
-                                 crossSegMEItems =
-                                     [ (r1, r2, a_idx, b_idx)
-                                     | (r2, r1s) <- M.toList all_me_inhibs
-                                     , Just b_idx <- [M.lookup r2 ruleToSegIdx]
-                                     , r1 <- r1s
-                                     , Just a_idx <- [M.lookup r1 ruleToSegIdx]
-                                     , a_idx /= b_idx
+                                 (crossSegMEPairs, badMEPromoteList) =
+                                     foldl' checkDRDB ([], []) (M.toList local_drdb)
+                                   where
+                                     checkDRDB acc (r2, dset) =
+                                         case M.lookup r2 schedPos of
+                                           Nothing -> acc
+                                           Just pos2 ->
+                                             S.foldl' (checkPair r2 pos2) acc dset
+                                     checkPair r2 pos2 acc@(pairs, bads) r1
+                                       | r1 `S.member` vmeth_set = acc
+                                       | otherwise =
+                                           case M.lookup r1 execPos of
+                                             Nothing -> acc
+                                             Just pos1 ->
+                                               case (M.lookup (Exec r1) nodeToSegIdx, M.lookup (Sched r2) nodeToSegIdx) of
+                                                 (Just a_idx, Just b_idx)
+                                                   | a_idx == b_idx -> acc
+                                                   | pos1 < pos2 ->
+                                                       if isSafeMEEdge a_idx b_idx
+                                                       then ((a_idx, b_idx) : pairs, bads)
+                                                       else (pairs, r1 : r2 : bads)
+                                                   | otherwise ->
+                                                       if isSafeMEEdge b_idx a_idx
+                                                       then ((b_idx, a_idx) : pairs, bads)
+                                                       else (pairs, r1 : r2 : bads)
+                                                 (Nothing, Just b_idx) ->
+                                                   case (M.lookup (Exec r1) bToIdx, M.lookup b_idx segSigsByIdx) of
+                                                     (Just bi, Just (aftB, befB)) ->
+                                                       let ok = if pos1 < pos2
+                                                                then bi `IS.member` aftB
+                                                                else bi `IS.member` befB
+                                                       in if ok then acc else (pairs, r2 : bads)
+                                                     _ -> (pairs, r2 : bads)
+                                                 (Just a_idx, Nothing) ->
+                                                   if pos1 < pos2
+                                                   then (pairs, r1 : bads)
+                                                   else case (M.lookup (Sched r2) bToIdx, M.lookup a_idx segSigsByIdx) of
+                                                          (Just bi, Just (aftA, _)) | bi `IS.member` aftA -> acc
+                                                          _ -> (pairs, r1 : bads)
+                                                 (Nothing, Nothing) -> acc
+
+                                 toPromote = S.fromList
+                                     [ r
+                                     | r <- badMEPromoteList
+                                     , not (r `S.member` meth_set)
+                                     , not (r `S.member` cc_rules)
                                      ]
-                                 badCrossSegME =
-                                     [ (r1, r2)
-                                     | (r1, r2, a_idx, b_idx) <- crossSegMEItems
-                                     , not (isSafeMEEdge a_idx b_idx)
-                                     ]
-                                 badPromotedME =
-                                     if S.null promotedRules
-                                     then []
-                                     else
-                                       [ r_int
-                                       | (r2, r1s) <- M.toList all_me_inhibs
-                                       , r1 <- r1s
-                                       , r_int <-
-                                           case (M.lookup r1 ruleToSegIdx, M.lookup r2 ruleToSegIdx) of
-                                             (Nothing, Just b_idx) | r1 `S.member` promotedRules ->
-                                               case (M.lookup (Exec r1) bToIdx, M.lookup b_idx segSigsByIdx) of
-                                                 (Just bi, Just (aftB, _)) | bi `IS.member` aftB -> []
-                                                 _ -> [r2]
-                                             (Just _, Nothing) | r2 `S.member` promotedRules -> [r1]
-                                             _ -> []
-                                       ]
-                                 toPromote = S.fromList $
-                                     concatMap (\(r1, r2) -> [r1, r2]) badCrossSegME ++ badPromotedME
                                  newPromoted = S.union promotedRules toPromote
                              in if not (S.null toPromote)
                                 then if iter < maxPromoteIters && S.size newPromoted > S.size promotedRules
                                      then trySummarize (iter + 1) newPromoted
-                                     else dbg ("SKIP unsafe-ME (int=" ++ show internal_count ++ ", bnd=" ++ show boundary_count ++ ", segs=" ++ show (length indexedSegs) ++ ", badME=" ++ show (length badCrossSegME) ++ "/" ++ show (length crossSegMEItems) ++ ", prom=" ++ show (S.size promotedRules) ++ ")") Nothing
+                                     else dbg ("SKIP unsafe-ME (int=" ++ show internal_count ++ ", bnd=" ++ show boundary_count ++ ", segs=" ++ show (length indexedSegs) ++ ", badME=" ++ show (S.size toPromote) ++ "/" ++ show (length crossSegMEPairs) ++ ", prom=" ++ show (S.size promotedRules) ++ ")") Nothing
                                 else
-                                  let crossSegMEPairs = [ (a_idx, b_idx) | (_, _, a_idx, b_idx) <- crossSegMEItems ]
-                                      me_priors_by_seg =
-                                          foldl' (\m (a_idx, b_idx) ->
-                                                    M.insertWith (++) (Exec (mkModSegId b_idx)) [Exec (mkModSegId a_idx)] m)
+                                  let me_priors_by_seg =
+                                          foldl' (\m (src_idx, dst_idx) ->
+                                                    M.insertWith (++) (Exec (mkModSegId dst_idx)) [Exec (mkModSegId src_idx)] m)
                                                  M.empty crossSegMEPairs
                                       sum_smap_final = M.unionWith (\a b -> stableOrdNub (a ++ b)) me_priors_by_seg sum_smap
 

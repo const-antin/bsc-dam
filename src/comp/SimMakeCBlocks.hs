@@ -420,6 +420,41 @@ getExprIds in_sched def_map known ((ASDef _ id):es) =
          Nothing    -> getExprIds in_sched def_map known' es
 getExprIds in_sched def_map known (_:es) = getExprIds in_sched def_map known es
 
+-- Collect ADef IDs needed to schedule a single rule's WILL_FIRE (target_wf),
+-- stopping at any OTHER rule's WILL_FIRE (while still expanding method WILL_FIREs
+-- such as DEF_WILL_FIRE_m = PORT_EN_m). Without this, when modular scheduling splits
+-- higher-urgency rule r1 (Sched+Exec) and lower-urgency rule r2 (Sched) across
+-- separate step_seg_k functions, r2 would re-evaluate and overwrite r1's WILL_FIRE
+-- after r1 has already executed and mutated state, breaking conflict inhibition.
+getRuleSchedExprIds :: AId -> S.Set AId -> DefMap -> IdSet -> [AExpr] -> IdSet
+getRuleSchedExprIds _ _ _ known [] = known
+getRuleSchedExprIds target_wf meth_wf_set def_map known ((APrim _ _ _ args):es) =
+  getRuleSchedExprIds target_wf meth_wf_set def_map known (args ++ es)
+getRuleSchedExprIds target_wf meth_wf_set def_map known ((AMethCall _ _ _ args):es) =
+  getRuleSchedExprIds target_wf meth_wf_set def_map known (args ++ es)
+getRuleSchedExprIds target_wf meth_wf_set def_map known ((ATuple _ elems):es) =
+  getRuleSchedExprIds target_wf meth_wf_set def_map known (elems ++ es)
+getRuleSchedExprIds target_wf meth_wf_set def_map known ((ATupleSel _ e _):es) =
+  getRuleSchedExprIds target_wf meth_wf_set def_map known (e:es)
+getRuleSchedExprIds target_wf meth_wf_set def_map known ((ANoInlineFunCall _ _ _ args):es) =
+  getRuleSchedExprIds target_wf meth_wf_set def_map known (args ++ es)
+getRuleSchedExprIds target_wf meth_wf_set def_map known ((AFunCall _ _ _ _ args):es) =
+  getRuleSchedExprIds target_wf meth_wf_set def_map known (args ++ es)
+getRuleSchedExprIds target_wf meth_wf_set def_map known ((ASDef _ id):es) =
+  if id `S.member` known ||
+     (isIdWillFire id && id /= target_wf && not (id `S.member` meth_wf_set))
+  then getRuleSchedExprIds target_wf meth_wf_set def_map known es
+  else let known' = id `S.insert` known
+       in case M.lookup id def_map of
+         (Just def) -> getRuleSchedExprIds target_wf meth_wf_set def_map known' ((adef_expr def):es)
+         Nothing    -> getRuleSchedExprIds target_wf meth_wf_set def_map known' es
+getRuleSchedExprIds target_wf meth_wf_set def_map known (_:es) =
+  getRuleSchedExprIds target_wf meth_wf_set def_map known es
+
+modMethWFSet :: ModMethMap -> String -> S.Set AId
+modMethWFSet full_meth_map modtype =
+  S.fromList [ mkIdWillFire r | (_, _, _, _, rs) <- M.elems (findModMeth full_meth_map modtype), r <- rs ]
+
 -- Create the SimCCBlock for a SimPackage
 onePackageToBlock :: Flags -> NameMap -> ModDefMap -> ModMethMap -> CallMap ->
                      M.Map String InstModMap -> M.Map (String, Int) (Bool, Bool) ->
@@ -667,19 +702,7 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                                 let sub_inst = getIdQualString rid
                                     call_stmt = SFSFunctionCall (setIdQualString emptyId sub_inst)
                                                                 ("step_seg_" ++ show sub_k) []
-                                    sub_dirty_elig =
-                                        is_dirty_eligible &&
-                                        case M.lookup sub_inst local_inst_map of
-                                          Just cm -> S.member cm dirty_eligible
-                                          Nothing -> False
-                                    prop_stmts =
-                                        if sub_dirty_elig
-                                        then let sub_flag = ASDef dirtyFlagType (dirtyFlagId `inlineIdFrom` sub_inst)
-                                                 sub_b1 = APrim dummy_id dirtyFlagType PrimAnd [sub_flag, dirtyVal2]
-                                             in [SFSAssign False dirtyFlagId
-                                                   (APrim dummy_id dirtyFlagType PrimOr [dirtyRef, sub_b1])]
-                                        else []
-                                in call_stmt : prop_stmts
+                                in [call_stmt]
                               Nothing ->
                                 let wf = mkIdWillFire rid
                                     exec_stmts = if is_dirty_eligible
@@ -694,7 +717,8 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                                 inst      = getIdQualString qual_rid
                                 modtype   = findInstMod local_inst_map inst
                                 dmap      = findModDef full_dmap modtype
-                                ids       = S.toList $ getExprIds True dmap S.empty [ASDef bit_type unqual_wf]
+                                meth_wfs  = modMethWFSet full_meth_map modtype
+                                ids       = S.toList $ getRuleSchedExprIds unqual_wf meth_wfs dmap S.empty [ASDef bit_type unqual_wf]
                                 defs      = tsortADefs $ map (findDef dmap) ids
                                 stmts     = map mkDefAssign defs
                                 scopeFn s = if null inst then s else addScope inst s
@@ -724,7 +748,27 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                                             , p `S.notMember` wf_rdy_set
                                             ]
                             in rdy_calls ++ qual_stmts2
-                        body0 = stableOrdNub (concatMap emitNode (sms_nodes seg))
+                        -- Propagate dirty bit 1 from each distinct dirty-eligible child
+                        -- AFTER all its step_seg_k() calls in this segment (outside stableOrdNub,
+                        -- which would otherwise deduplicate away propagation for 2nd+ calls).
+                        called_dirty_subs =
+                            if not is_dirty_eligible then []
+                            else stableOrdNub
+                                   [ sub_inst
+                                   | Exec rid <- sms_nodes seg
+                                   , Just _ <- [parseModSegId rid]
+                                   , let sub_inst = getIdQualString rid
+                                   , Just cm <- [M.lookup sub_inst local_inst_map]
+                                   , S.member cm dirty_eligible
+                                   ]
+                        sub_prop_stmts =
+                            [ let sub_flag = ASDef dirtyFlagType (dirtyFlagId `inlineIdFrom` sub_inst)
+                                  sub_b1 = APrim dummy_id dirtyFlagType PrimAnd [sub_flag, dirtyVal2]
+                              in SFSAssign False dirtyFlagId
+                                   (APrim dummy_id dirtyFlagType PrimOr [dirtyRef, sub_b1])
+                            | sub_inst <- called_dirty_subs
+                            ]
+                        body0 = stableOrdNub (concatMap emitNode (sms_nodes seg)) ++ sub_prop_stmts
                         body = if is_dirty_eligible && not (null body0)
                                then [SFSCond dirtyBit0 body0 []]
                                else body0
@@ -732,12 +776,34 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
 
                 -- Reset EN/WF flags for all Action/ActionValue methods of this module
                 -- and recursively for any modularized child instances.
+                -- For dirty-eligible modules, also clear segment rule CAN_FIRE/WILL_FIRE
+                -- flags so a mid-cycle wakeup (DEF___bsc_dirty 0 -> 3 via an Action method)
+                -- after a skipped Sched segment can never execute a stale rule or inhibitor.
                 own_meth_map = findModMeth full_meth_map class_name
                 own_en_wf_stmts =
                     concat [ maybe [] (\v -> [SFSAssign True (vName_to_id v) aFalse]) men ++
                              [ SFSAssign False (mkIdWillFire r) aFalse | r <- rs ]
                            | (men, _, _, _, rs) <- M.elems own_meth_map
                            ]
+                seg_exec_rule_ids =
+                    if not is_dirty_eligible then []
+                    else stableOrdNub
+                           [ rid
+                           | seg <- mod_segs
+                           , Exec rid <- sms_nodes seg
+                           , not (isModSegId rid)
+                           ]
+                seg_sched_rule_ids =
+                    if not is_dirty_eligible then []
+                    else stableOrdNub
+                           [ rid
+                           | seg <- mod_segs
+                           , Sched rid <- sms_nodes seg
+                           , rid `S.notMember` sms_meth_set seg
+                           ]
+                own_rule_fire_stmts =
+                    [ SFSAssign False (mkIdWillFire rid) aFalse | rid <- seg_exec_rule_ids ] ++
+                    [ SFSAssign False (mkIdCanFire rid) aFalse  | rid <- seg_sched_rule_ids ]
                 child_reset_stmts =
                     [ SFSFunctionCall (avi_vname avi) "step_reset_en" []
                     | avi <- raw_avis
@@ -745,7 +811,7 @@ onePackageToBlock flags name_map full_dmap full_meth_map call_map
                     , M.member m_name (ssys_mod_segments ss)
                     ]
                 reset_en_body =
-                    let inner = own_en_wf_stmts ++ child_reset_stmts
+                    let inner = own_en_wf_stmts ++ own_rule_fire_stmts ++ child_reset_stmts
                     in if is_dirty_eligible
                        then [SFSCond dirtyEq0 [] (dirtyShift : inner)]
                        else inner
@@ -1168,7 +1234,7 @@ mkScheduleStmts flags mod_segs mod_tick_edges par_safe_mods top_ifc top_vmeth_se
       gate_substs = mkGateSubstMap top_gates $
                         concatMap (di_clock_substs . snd) domain_infos
       mkStmt = mkSchedStmts top_ifc top_vmeth_set top_ameth_set
-                            inst_map full_def_map non_prim_calls
+                            inst_map full_def_map full_meth_map non_prim_calls
                             gate_substs sched_conflicts sched_ME_inhibits
       parConcatMkStmt ns =
           let n = length ns
@@ -1633,9 +1699,9 @@ addScope scope (SFSParBatch stmts) =
 
 -- Create the SimCCFnStmts that correspond to a schedule node
 mkSchedStmts :: [AIFace] -> S.Set AId -> S.Set AId -> InstModMap -> ModDefMap ->
-                M.Map ARuleId [AId] -> GateSubstMap ->
+                ModMethMap -> M.Map ARuleId [AId] -> GateSubstMap ->
                 [(AId, [AId])] -> M.Map AId [AId] -> SchedNode -> [SimCCFnStmt]
-mkSchedStmts top_ifc top_vmeth_set top_ameth_set inst_map full_dmap
+mkSchedStmts top_ifc top_vmeth_set top_ameth_set inst_map full_dmap full_meth_map
              calls_by_rule gate_substs sched_conflicts sched_me_inhibits
              (Sched qual_rid) =
   let method_calls = fromMaybe [] (M.lookup qual_rid calls_by_rule)
@@ -1649,10 +1715,10 @@ mkSchedStmts top_ifc top_vmeth_set top_ameth_set inst_map full_dmap
                                         inst_map full_dmap method_calls
                                         gate_substs sched_conflicts
                                         sched_me_inhibits qual_rid
-          else mkRuleSchedStmts inst_map full_dmap method_calls
+          else mkRuleSchedStmts inst_map full_dmap full_meth_map method_calls
                                 gate_substs sched_conflicts sched_me_inhibits
                                 qual_rid
-mkSchedStmts top_ifc top_vmeth_set top_ameth_set inst_map full_dmap
+mkSchedStmts top_ifc top_vmeth_set top_ameth_set inst_map full_dmap _full_meth_map
              calls_by_rule gate_substs sched_conflicts sched_me_inhibits
              (Exec rid) =
   case parseModSegId rid of
@@ -1742,10 +1808,10 @@ mkActionMethodSchedStmts top_ifc top_vmeth_set top_ameth_set inst_map
   in map (addScope top_blk_name) stmts
 
 -- Make statements for determining if a rule should fire
-mkRuleSchedStmts :: InstModMap -> ModDefMap -> [AId] ->
+mkRuleSchedStmts :: InstModMap -> ModDefMap -> ModMethMap -> [AId] ->
                     GateSubstMap -> [(AId, [AId])] -> M.Map AId [AId] ->
                     AId -> [SimCCFnStmt]
-mkRuleSchedStmts inst_map full_dmap method_calls
+mkRuleSchedStmts inst_map full_dmap full_meth_map method_calls
                  gate_substs sched_conflicts sched_me_inhibits
                  qual_rid =
   let bit_type  = ATBit 1
@@ -1759,10 +1825,11 @@ mkRuleSchedStmts inst_map full_dmap method_calls
       inst = getIdQualString qual_rid
       modtype = findInstMod inst_map inst
       def_map = findModDef full_dmap modtype
+      meth_wfs = modMethWFSet full_meth_map modtype
 
       -- ----------
       -- Get all the defs needed for the WF expr
-      ids = S.toList $ getExprIds True def_map S.empty [ASDef bit_type unqual_wf]
+      ids = S.toList $ getRuleSchedExprIds unqual_wf meth_wfs def_map S.empty [ASDef bit_type unqual_wf]
       defs = tsortADefs $ map (findDef def_map) ids
 
       -- ----------
