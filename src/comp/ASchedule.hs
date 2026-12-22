@@ -2859,17 +2859,27 @@ getStateInfo ss = (NoConflictSet cfMap,
               scMnc = ModNC methIdx (buildBitArr cfPairs (sbPairs ++ sbrPairs)) stride scExtra
           in (cfMnc, pcMnc, scMnc)
 
-      -- Build ModNC triples ONCE per unique (vName, numFields) module type!
-      modKey modInfo = (vName modInfo, length (vFields modInfo))
-      modNCMap = M.fromList
-          [ (modKey modInfo, buildModNCs modInfo)
-          | AVInst { avi_vmi = modInfo } <- ss
-          ]
-      (cfMap, pcMap, scMap) =
-          foldl' (\(cm, pm, sm) (AVInst { avi_vname = inst, avi_vmi = modInfo }) ->
-                    let (cfM, pcM, scM) = modNCMap M.! modKey modInfo
-                    in (M.insert inst cfM cm, M.insert inst pcM pm, M.insert inst scM sm))
-                 (M.empty, M.empty, M.empty)
+      -- Build ModNC triples ONCE per unique (vName, methods, methodConflictInfo).
+      -- Distinct primitives/wrappers can share (vName, length vFields) while having
+      -- different method names or conflict tables (e.g. RWire0 vs PulseWire, or
+      -- distinct parameterizations), so the cache key must include the exact method
+      -- list and (sCF, sSB, sSBR) conflict tables.
+      modKey modInfo =
+          let mci = methodConflictInfo (vSched modInfo)
+              ms  = [ m | Method { vf_name = m } <- vFields modInfo ]
+          in (vName modInfo, length ms, length (sCF mci), length (sSB mci), length (sSBR mci),
+              ms, sCF mci, sSB mci, sSBR mci)
+      (_, cfMap, pcMap, scMap) =
+          foldl' (\(cache, cm, pm, sm) (AVInst { avi_vname = inst, avi_vmi = modInfo }) ->
+                    let k = modKey modInfo
+                        (cache', (cfM, pcM, scM)) =
+                            case M.lookup k cache of
+                              Just triple -> (cache, triple)
+                              Nothing ->
+                                let triple = buildModNCs modInfo
+                                in (M.insert k triple cache, triple)
+                    in (cache', M.insert inst cfM cm, M.insert inst pcM pm, M.insert inst scM sm))
+                 (M.empty, M.empty, M.empty, M.empty)
                  ss
       rss = sort [ (MethodId inst m, n)
                  | AVInst { avi_vname = inst, avi_vmi = modInfo } <- ss
